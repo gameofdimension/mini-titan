@@ -1,0 +1,40 @@
+set -xeuo pipefail
+
+WHEELS_DIR=${WHEELS_DIR:-./wheels_nightly_cu130}
+
+for wheel in \
+  "torch-2.16.0.dev20261007+cu130-cp312-cp312-manylinux_2_28_x86_64.whl" \
+  "triton-3.9.0+gitaad2a60d-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+do
+  if [ ! -f "${WHEELS_DIR}/${wheel}" ]; then
+    echo "Missing ${wheel} in ${WHEELS_DIR}" >&2
+    exit 1
+  fi
+done
+
+pip install uv -i http://pypi.vip.vip.com/simple --trusted-host pypi.vip.vip.com
+
+# check .venv existence
+if [ ! -f ".venv-kimi/bin/activate" ]; then
+  uv venv .venv-kimi
+fi
+
+source .venv-kimi/bin/activate
+
+# 1. Install the local nightly wheels first. --no-deps is required: the
+#    resolver must not try to resolve torch deps against the unreachable
+#    nightly index; step 2 covers them from the mirror.
+uv pip install --no-deps "${WHEELS_DIR}/torch-"*.whl "${WHEELS_DIR}/triton-"*.whl
+
+# 2. Everything else from the internal mirror. The already-installed nightly
+#    torch satisfies torch_remat's torch>=2.10.0, and uv keeps installed
+#    pre-releases (verified: it is not replaced by the mirror's stable).
+uv pip install -r requirements.txt --index-url http://pypi.vip.vip.com/simple
+
+# 3. Kimi K3 VLM deps (models/kimi_k3 -> .ci/docker/requirements-vlm.txt minus
+#    einops/pillow which requirements.txt already provides).
+uv pip install torchvision av jax --index-url http://pypi.vip.vip.com/simple
+
+CUDA_VISIBLE_DEVICES=0,1,2,3 NGPU=4 \
+  MODULE=torchtitan_recipes.tests.models.kimi_k3 CONFIG=kimi_k3_debugmodel \
+  ./run_train.sh
