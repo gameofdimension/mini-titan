@@ -12,7 +12,11 @@ do
   fi
 done
 
-pip install uv -i http://pypi.vip.vip.com/simple --trusted-host pypi.vip.vip.com
+# Install uv only if missing; tolerate PEP 668 (externally managed) hosts.
+if ! command -v uv >/dev/null 2>&1; then
+  pip install uv -i http://pypi.vip.vip.com/simple --trusted-host pypi.vip.vip.com \
+    || pip install uv -i http://pypi.vip.vip.com/simple --trusted-host pypi.vip.vip.com --break-system-packages
+fi
 
 # check .venv existence
 if [ ! -f ".venv-dsv4/bin/activate" ]; then

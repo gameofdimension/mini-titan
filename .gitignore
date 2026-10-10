@@ -54,3 +54,6 @@ CLAUDE_CONTEXT/
 .lycheecache
 
 .zcodeignore
+*.code-workspace
+# virtualenvs created by dsv4.sh / kimi_k3.sh / dsv3.sh
+.venv*
