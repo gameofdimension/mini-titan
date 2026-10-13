@@ -13,56 +13,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 
 import spmd_types as spmd
-import spmd_types._collectives as _spmd_collectives
 from spmd_types.checker import typecheck
-
-
-class _NeverAsync:
-    """占位类: spmd_types 会 isinstance(result, funcol.AsyncCollectiveTensor),
-    同步实现返回的是普通张量, 永远不会命中."""
-
-
-class _SyncFuncol:
-    """把 spmd_types 依赖的 functional collectives 替换为同步的裸 torch.distributed 实现.
-
-    nightly torch 的 AsyncCollectiveTensor.wait() 间歇性缺少消费侧流依赖:
-    连续同尺寸集合通信时, 后续读取可能拿到分配器复用的上一个结果的缓冲区
-    (dp4 下逐步 reduce-scatter/all-gather 参数时实测 7/8 概率数据错乱, 且
-    模型 forward/backward 的行并行 all_reduce 同样会中招). 换成命令式同步
-    集合通信后彻底消失; SPMD 类型语义(标注/路由/自动微分)不受影响.
-    """
-
-    @staticmethod
-    def all_reduce(x, reduce_op, pg):
-        out = x.clone()
-        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=pg)
-        return out
-
-    @staticmethod
-    def all_gather_tensor(x, gather_dim, pg):
-        w = dist.get_world_size(pg)
-        shape = list(x.shape)
-        shape[gather_dim] *= w
-        out = x.new_empty(shape)
-        dist.all_gather_into_tensor(out, x.contiguous(), group=pg)
-        return out
-
-    @staticmethod
-    def reduce_scatter_tensor(x, reduce_op, scatter_dim, pg):
-        assert scatter_dim == 0, "demo 只用到沿第 0 维的 reduce-scatter"
-        w = dist.get_world_size(pg)
-        shape = list(x.shape)
-        shape[scatter_dim] //= w
-        out = x.new_empty(shape)
-        dist.reduce_scatter_tensor(out, x.contiguous(), group=pg)
-        return out
-
-    AsyncCollectiveTensor = _NeverAsync
-
-
-def install_sync_collectives() -> None:
-    """让 spmd_types 的所有集合通信走同步实现, 须在任何 collective 之前调用."""
-    _spmd_collectives.funcol = _SyncFuncol  # noqa: B010
 
 
 class Zero1AdamW:
@@ -117,7 +68,6 @@ class Zero1AdamW:
         # 1) 梯度 reduce-scatter: 每 rank 得到自己切片的全局归约梯度.
         #    R 参数的梯度在数学上是部分和(P): 各 rank 的 microbatch 不同.
         #    开着 typecheck 时 backward 会自动标好; 关闭时这条 assert 补上.
-        # (集合通信走 install_sync_collectives 装的同步实现, 无异步竞态)
         for p, view in self.shards:
             g = p.grad.contiguous()
             spmd.assert_type(g, {"dp": spmd.P})

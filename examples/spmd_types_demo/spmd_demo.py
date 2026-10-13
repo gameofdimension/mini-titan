@@ -35,7 +35,7 @@ import spmd_types as spmd
 from config import Config
 from data import build_full_state, synth_batch
 from model import build_tp_model
-from train import Zero1AdamW, fmt_type, install_sync_collectives, maybe_typecheck
+from train import Zero1AdamW, fmt_type, maybe_typecheck
 
 
 def main():
@@ -60,14 +60,16 @@ def main():
             f"ground truth 有 {len(gt_losses)} 步, 本次运行 {args.steps} 步, 无法对比"
         )
 
+    assert "dev" not in torch.__version__, (
+        f"当前 torch {torch.__version__} 是 nightly 版本, 其 functional collectives "
+        "的异步竞态会让 Zero-1 路径稳定出错(dp4 6/6 复现). 请使用正式版 torch."
+    )
     dist.init_process_group(backend="nccl")
     # CUDA 上部分内核默认非确定(如 embedding 反向的 atomicAdd 累加顺序).
     # 这些 ~1e-16 的运行间噪声会被 AdamW 的归一化更新放大成 O(lr) 的随机
     # 步长, 偶发性破坏 ground truth 对比 (实测 5 次里 1 次). 开启确定性内核
     # 后逐位稳定; warn_only=True 允许个别无确定性实现的算子回退并告警.
     torch.use_deterministic_algorithms(True, warn_only=True)
-    # spmd_types 的集合通信换同步实现, 规避 nightly funcol 的异步竞态 (见 README 坑 4)
-    install_sync_collectives()
     rank = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)

@@ -33,7 +33,7 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 | `config.py` | 超参 |
 | `data.py` | 确定性初始化(全 rank 一致的全局权重) + 每步合成的 token 数据(种子含 step) |
 | `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、Zero-1 友好的类型标注 |
-| `train.py` | Zero-1 AdamW 优化器(参数复制 + 分片优化器状态)、typecheck 上下文、同步集合通信 shim、类型打印 |
+| `train.py` | Zero-1 AdamW 优化器(参数复制 + 分片优化器状态)、typecheck 上下文、类型打印 |
 
 ## 覆盖的 spmd_types 概念
 
@@ -97,7 +97,7 @@ torch.optim.AdamW 原生更新切片视图      原地写穿参数存储, m/v �
 dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, 梯度 P
 ```
 
-## 四个最容易踩的坑 (调试中实际踩过)
+## 三个最容易踩的坑 (调试中实际踩过)
 
 1. **行并行求和应写 `redistribute(P, I)` 而不是 `P -> R`**。
    TP 内各 rank 的损失相同, 梯度天然不变(`I` 的语义), all_reduce 的 backward
@@ -119,26 +119,28 @@ dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, �
      `torch.use_deterministic_algorithms(True, warn_only=True)` +
      `CUBLAS_WORKSPACE_CONFIG=:4096:8`。
 
-4. **nightly torch 的 funcol 异步集合通信间歇性缺少流依赖**。
-   spmd_types 的 `redistribute` 走 `torch.distributed._functional_collectives`,
-   其 `AsyncCollectiveTensor.wait()` 在连续多次同尺寸集合通信时偶尔没有
-   建立消费侧的流依赖: Zero-1 逐步对每个参数 reduce-scatter/all-gather 时,
-   `copy_`/optimizer 会读到分配器复用的**上一个参数**的缓冲区(dp4 实测 7/8
-   概率, bias 里出现 norm 权重的值); 模型 forward/backward 里的行并行
-   all_reduce 同样会中招(tp4 偶发)。对策: `train.install_sync_collectives()`
-   把 spmd_types 用到的三个 funcol 原语替换为同步的裸 `torch.distributed`
-   实现(类型语义不变, 只换传输层), 入口处安装。
+## 环境说明
+
+需要正式版 torch(入口处有版本断言, nightly 会直接报错): torch 的
+`AsyncCollectiveTensor.wait()` 存在间歇性竞态——连续同尺寸集合通信时消费侧
+可能读到分配器复用的上一个结果的缓冲区。同一份 demo(float64 + 确定性内核)
+实测: **tp>=2 路径(模型前向/反向的行并行 all_reduce)在正式版 2.14.1 上也会
+偶发**(dp1xtp4 3/6 次失败, 失败与成功交替、幅度 1e-4 级, 是竞态特征而非
+demo 逻辑错误; 同代码换同步集合通信后 6/6 逐位一致); Zero-1 路径在 nightly
+上必现(6/6)、正式版上未见失败(9/9)。两版捆绑 CUDA/NCCL 相同(13.0/2.30.7),
+Python 层等价, 问题在 pytorch 自身 C++ 层。**因此 dp1xtp4 的 ground truth
+对比在 torch 修复前可能出现偶发 FAIL, 属上游问题**; 已知相关 issue:
+[pytorch#133421](https://github.com/pytorch/pytorch/issues/133421)。
 
 ## 验证结论
 
-float64 + 确定性内核 + 同步集合通信下, 与单卡 ground truth (`--dp 1 --tp 1`)
-的逐步 loss 对比(容差 1e-8):
+正式版 torch 2.14.1 + float64 + 确定性内核下, 与单卡 ground truth
+(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
 
 - dp2 x tp2 x {local, off, global}: 1.78e-15 (TP 部分和的 fp64 重结合噪声)
-- dp4 x tp1 (纯 Zero-1): 0.00e+00 (逐位一致)
-- dp1 x tp4 (纯 TP): 1.78e-15
-- dp4 与 tp4 各连续 6 次无一次失败(此前偶发失败均为 README 坑 3/坑 4 的
-  噪声/竞态, 见对应对策)
+- dp4 x tp1 (纯 Zero-1): 0.00e+00, 逐位一致 (9/9 次稳定)
+- dp1 x tp4 (纯 TP): 通过时 1.78e-15, 但存在上游 funcol 竞态导致的偶发
+  FAIL (3/6), 见"环境说明"
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。
