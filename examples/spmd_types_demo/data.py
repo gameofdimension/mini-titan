@@ -20,26 +20,28 @@ def build_full_state(cfg: Config, device: torch.device) -> dict[str, torch.Tenso
     D, V = cfg.dim, cfg.vocab_size
 
     def init(*shape, fan_in: int) -> torch.Tensor:
-        return (torch.randn(*shape, generator=g) / (fan_in**0.5)).to(device)
+        return (torch.randn(*shape, generator=g) / (fan_in**0.5)).to(
+            device=device, dtype=cfg.dtype
+        )
 
     state: dict[str, torch.Tensor] = {}
     state["embed"] = init(V, D, fan_in=D)
     for i in range(cfg.n_layers):
-        state[f"l{i}_norm1"] = torch.ones(D).to(device)
+        state[f"l{i}_norm1"] = torch.ones(D, dtype=cfg.dtype, device=device)
         state[f"l{i}_qw"] = init(D, D, fan_in=D)
-        state[f"l{i}_qb"] = torch.zeros(D).to(device)
+        state[f"l{i}_qb"] = torch.zeros(D, dtype=cfg.dtype, device=device)
         state[f"l{i}_kw"] = init(D, D, fan_in=D)
-        state[f"l{i}_kb"] = torch.zeros(D).to(device)
+        state[f"l{i}_kb"] = torch.zeros(D, dtype=cfg.dtype, device=device)
         state[f"l{i}_vw"] = init(D, D, fan_in=D)
-        state[f"l{i}_vb"] = torch.zeros(D).to(device)
+        state[f"l{i}_vb"] = torch.zeros(D, dtype=cfg.dtype, device=device)
         state[f"l{i}_ow"] = init(D, D, fan_in=D)
-        state[f"l{i}_ob"] = torch.zeros(D).to(device)
-        state[f"l{i}_norm2"] = torch.ones(D).to(device)
+        state[f"l{i}_ob"] = torch.zeros(D, dtype=cfg.dtype, device=device)
+        state[f"l{i}_norm2"] = torch.ones(D, dtype=cfg.dtype, device=device)
         state[f"l{i}_up_w"] = init(4 * D, D, fan_in=D)
-        state[f"l{i}_up_b"] = torch.zeros(4 * D).to(device)
+        state[f"l{i}_up_b"] = torch.zeros(4 * D, dtype=cfg.dtype, device=device)
         state[f"l{i}_down_w"] = init(D, 4 * D, fan_in=4 * D)
-        state[f"l{i}_down_b"] = torch.zeros(D).to(device)
-    state["final_norm"] = torch.ones(D).to(device)
+        state[f"l{i}_down_b"] = torch.zeros(D, dtype=cfg.dtype, device=device)
+    state["final_norm"] = torch.ones(D, dtype=cfg.dtype, device=device)
     state["head_w"] = init(V, D, fan_in=D)
     return state
 

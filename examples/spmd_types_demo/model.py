@@ -148,7 +148,7 @@ class RMSNorm(nn.Module):
         spmd.assert_type(self.weight, {"dp": spmd.R, "tp": spmd.I})
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = F.rms_norm(x.float(), x.shape[-1:], self.weight.float()).to(x.dtype)
+        out = F.rms_norm(x, x.shape[-1:], self.weight)
         return spmd.assert_type(out, {"dp": spmd.S(0), "tp": spmd.I})
 
 

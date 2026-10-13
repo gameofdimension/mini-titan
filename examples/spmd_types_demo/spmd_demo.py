@@ -4,7 +4,9 @@
 """spmd_types 学习 demo 入口: mini dense LLM 的 Zero-1 数据并行 + 张量并行训练.
 
 并行方案: Zero-1 数据并行 (dp) + Megatron 式张量并行 (tp), 如 4 卡 = dp2 x tp2.
-概念讲解见同目录 README.md; 模型实现见 model.py, 参考模型见 reference.py.
+ground truth: demo 自身以 --dp 1 --tp 1 运行即是单机版(全部通信退化为 no-op),
+先 --save-losses 保存其 loss 轨迹, 多卡运行时 --expect-losses 逐步对比.
+概念讲解见同目录 README.md; 模型实现见 model.py.
 
 用法 (在仓库根目录):
     # 单卡 ground truth (demo 自身退化为单 GPU 训练)
@@ -21,6 +23,9 @@ import argparse
 import json
 import os
 
+# 必须在首个 cuBLAS 调用前设置, 否则 cuBLAS 可能选择非确定性算法
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
@@ -30,8 +35,7 @@ import spmd_types as spmd
 from config import Config
 from data import build_full_state, synth_batch
 from model import build_tp_model
-from reference import RefLM, ref_step
-from train import fmt_type, maybe_typecheck, zero1_step
+from train import Zero1AdamW, fmt_type, install_sync_collectives, maybe_typecheck
 
 
 def main():
@@ -47,7 +51,7 @@ def main():
     )
     args = parser.parse_args()
 
-    GT_TOL = 1e-4  # fp32 下集合通信求和顺序差异的余量
+    GT_TOL = 1e-8  # float64 下集合通信求和顺序差异 ~1e-16, 留足余量
     gt_losses = None
     if args.expect_losses:
         with open(args.expect_losses) as f:
@@ -57,6 +61,13 @@ def main():
         )
 
     dist.init_process_group(backend="nccl")
+    # CUDA 上部分内核默认非确定(如 embedding 反向的 atomicAdd 累加顺序).
+    # 这些 ~1e-16 的运行间噪声会被 AdamW 的归一化更新放大成 O(lr) 的随机
+    # 步长, 偶发性破坏 ground truth 对比 (实测 5 次里 1 次). 开启确定性内核
+    # 后逐位稳定; warn_only=True 允许个别无确定性实现的算子回退并告警.
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    # spmd_types 的集合通信换同步实现, 规避 nightly funcol 的异步竞态 (见 README 坑 4)
+    install_sync_collectives()
     rank = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -74,10 +85,10 @@ def main():
 
     # set_current_mesh: 此后 "dp"/"tp" 字符串可以在任何 API 中解析为对应轴
     with spmd.set_current_mesh(mesh):
-        # 相同种子 -> 每个 rank 都有完全一致的初始权重; 参考 model 各自 clone 一份
+        # 相同种子 -> 每个 rank 都有完全一致的初始权重
         state = build_full_state(cfg, device)
         model = build_tp_model(cfg, state, tp_size)
-        ref = RefLM(cfg, state)
+        optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
 
         b_local = cfg.global_batch // dp_size
         dp_rank = mesh["dp"].get_local_rank()
@@ -88,7 +99,6 @@ def main():
                 print(f"[types] 参数 {name:24s}: {fmt_type(p)}  shape={tuple(p.shape)}")
 
         dist_losses: list[float] = []
-        ref_losses: list[float] = []
         for step in range(args.steps):
             # 每步生成新数据; 种子含 step, 所有 rank (以及 ground truth 运行)
             # 在同一步拿到的都是同一份全局 batch
@@ -105,26 +115,25 @@ def main():
                 print(f"[types] loss       : {fmt_type(loss)}  (dp 上的部分和)")
             with spmd.no_typecheck():  # 与 torchtitan 一致: backward 区间关闭检查
                 (loss / dp_size).backward()  # 除以 dp: 梯度等于全局平均损失的梯度
-            zero1_step(model, cfg.lr, mesh)
+            optimizer.step()  # Zero-1: 梯度 reduce-scatter + 分片 AdamW + 参数 all-gather
 
             # 分布式 loss = 各 rank 部分和 all_reduce (P -> R) 再除以 dp
             avg_loss = spmd.redistribute(
                 loss.detach() / dp_size, "dp", src=spmd.P, dst=spmd.R
             )
-            ref_loss = ref_step(ref, tokens, labels, cfg.lr)
             dist_losses.append(avg_loss.item())
-            ref_losses.append(ref_loss)
             if rank == 0:
                 gt_str = (
                     f"  gt loss={gt_losses[step]:.6f}"
                     if gt_losses is not None
                     else ""
                 )
-                print(
-                    f"[step {step}] dist loss={avg_loss.item():.6f}  "
-                    f"ref loss={ref_loss:.6f}{gt_str}  "
-                    f"|diff|={abs(avg_loss.item() - ref_loss):.2e}"
+                diff_str = (
+                    f"  |diff|={abs(avg_loss.item() - gt_losses[step]):.2e}"
+                    if gt_losses is not None
+                    else ""
                 )
+                print(f"[step {step}] dist loss={avg_loss.item():.6f}{gt_str}{diff_str}")
 
         # ---- ground truth 对比/保存 (只在 rank0 写文件; 对比各 rank 一致) ----
         if gt_losses is not None:
@@ -138,9 +147,7 @@ def main():
             assert max_diff <= GT_TOL, f"与单 GPU ground truth 偏差过大: {max_diff}"
         if args.save_losses and rank == 0:
             with open(args.save_losses, "w") as f:
-                json.dump(
-                    {"dist_losses": dist_losses, "ref_losses": ref_losses}, f, indent=2
-                )
+                json.dump({"dist_losses": dist_losses}, f, indent=2)
             print(f"[verify] loss 轨迹已保存到 {args.save_losses}")
 
     if rank == 0:
