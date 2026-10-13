@@ -44,13 +44,14 @@ def build_full_state(cfg: Config, device: torch.device) -> dict[str, torch.Tenso
     return state
 
 
-def synth_batch(cfg: Config, device: torch.device):
+def synth_batch(cfg: Config, device: torch.device, step: int):
     """合成输入: 随机起点 + 逐步 +1 (mod vocab) 的可学习规律.
 
-    返回 (tokens, labels), labels 是 tokens 左移一位的下一 token.
-    所有 rank 拿到的是同一份全局 batch, 各自再按 dp 切 microbatch.
+    种子含 step: 每步生成一份新数据, 但所有 rank (以及 ground truth 运行)
+    在同一步拿到的是同一份全局 batch. 返回 (tokens, labels), labels 是
+    tokens 左移一位的下一 token.
     """
-    g = torch.Generator(device="cpu").manual_seed(cfg.seed + 1)
+    g = torch.Generator(device="cpu").manual_seed(cfg.seed + 1 + step)
     starts = torch.randint(cfg.vocab_size, (cfg.global_batch, 1), generator=g)
     steps = torch.arange(cfg.seq_len).expand(cfg.global_batch, cfg.seq_len)
     tokens = ((starts + steps) % cfg.vocab_size).to(device)

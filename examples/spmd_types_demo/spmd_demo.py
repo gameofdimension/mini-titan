@@ -79,26 +79,28 @@ def main():
         model = build_tp_model(cfg, state, tp_size)
         ref = RefLM(cfg, state)
 
-        tokens, labels = synth_batch(cfg, device)
         b_local = cfg.global_batch // dp_size
         dp_rank = mesh["dp"].get_local_rank()
         sl = slice(dp_rank * b_local, (dp_rank + 1) * b_local)
-        # 每个 dp rank 取自己的 microbatch: 批维沿 dp 切分 -> {dp: S(0)};
-        # tp 轴上各 rank 输入相同 -> {tp: I}
-        tokens_in = spmd.assert_type(tokens[sl].clone(), {"dp": spmd.S(0), "tp": spmd.I})
-        labels_in = spmd.assert_type(labels[sl].clone(), {"dp": spmd.S(0), "tp": spmd.I})
 
         if rank == 0:
-            print(f"[types] 输入 tokens : {fmt_type(tokens_in)}  shape={tuple(tokens_in.shape)}")
             for name, p in list(model.named_parameters())[:4]:
                 print(f"[types] 参数 {name:24s}: {fmt_type(p)}  shape={tuple(p.shape)}")
 
         dist_losses: list[float] = []
         ref_losses: list[float] = []
         for step in range(args.steps):
+            # 每步生成新数据; 种子含 step, 所有 rank (以及 ground truth 运行)
+            # 在同一步拿到的都是同一份全局 batch
+            tokens, labels = synth_batch(cfg, device, step)
+            # 每个 dp rank 取自己的 microbatch: 批维沿 dp 切分 -> {dp: S(0)};
+            # tp 轴上各 rank 输入相同 -> {tp: I}
+            tokens_in = spmd.assert_type(tokens[sl].clone(), {"dp": spmd.S(0), "tp": spmd.I})
+            labels_in = spmd.assert_type(labels[sl].clone(), {"dp": spmd.S(0), "tp": spmd.I})
             with maybe_typecheck(args.typecheck):
                 logits, loss = model(tokens_in, labels_in)
             if rank == 0 and step == 0:
+                print(f"[types] 输入 tokens : {fmt_type(tokens_in)}  shape={tuple(tokens_in.shape)}")
                 print(f"[types] logits     : {fmt_type(logits)}  shape={tuple(logits.shape)}")
                 print(f"[types] loss       : {fmt_type(loss)}  (dp 上的部分和)")
             with spmd.no_typecheck():  # 与 torchtitan 一致: backward 区间关闭检查

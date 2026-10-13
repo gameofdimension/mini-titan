@@ -2,7 +2,7 @@
 
 用 [spmd_types](https://github.com/meta-pytorch/spmd_types) 的 SPMD 类型系统驱动一个
 mini dense LLM 的分布式训练: **Zero-1 数据并行 (dp) + Megatron 式张量并行 (tp)**,
-输入是合成的随机 token 序列(随机起点 + 逐步 +1 的可学习规律), 训练若干步,
+输入是合成的随机 token 序列(随机起点 + 逐步 +1 的可学习规律, 每步重新生成), 训练若干步,
 并与单 GPU ground truth 逐步对比 loss 验证数值正确性。
 
 ## 用法
@@ -31,7 +31,7 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 |---|---|
 | `spmd_demo.py` | 入口: mesh 初始化、训练循环、ground truth 保存/对比 |
 | `config.py` | 超参 |
-| `data.py` | 确定性初始化(全 rank 一致的全局权重) + 合成 token 数据 |
+| `data.py` | 确定性初始化(全 rank 一致的全局权重) + 每步合成的 token 数据(种子含 step) |
 | `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、Zero-1 友好的类型标注 |
 | `reference.py` | 不用任何并行/spmd_types 的朴素参考模型(进程内数值基准) |
 | `train.py` | Zero-1 优化器步、typecheck 上下文、类型打印工具 |
