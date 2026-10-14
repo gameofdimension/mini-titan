@@ -127,11 +127,16 @@ def main():
                 (loss / dp_size).backward()  # 除以 dp: 梯度等于全局平均损失的梯度
             optimizer.step()  # Zero-1: 梯度 reduce-scatter + 分片 AdamW + 参数 all-gather
 
-            # 分布式 loss = 各 rank 部分和 all_reduce (P -> R) 再除以 dp
-            avg_loss = spmd.redistribute(
-                loss.detach() / dp_size, "dp", src=spmd.P, dst=spmd.R
-            )
-            dist_losses.append(avg_loss.item())
+            # 分布式 loss = 各 rank 部分和 all_reduce (P -> R 的数值语义) 再除以 dp.
+            # 与优化器同理走裸 dist (见 train.py _dp_bare_note): 这是 dp 组仅存的
+            # funcol 调用, 而不同进程组的 funcol 通信同时在飞会互相污染
+            # (README "环境说明"). 输出侧不再 assert_type R: 裸 all_reduce 是原地
+            # 改值, 张量还带着 P 标注, assert_type 的 refinement 语义会拒绝
+            # P->R 改写; avg 只喂 .item(), 下游无算子, 类型无关紧要.
+            avg = spmd.assert_type(loss.detach() / dp_size, {"dp": spmd.P})
+            dist.all_reduce(avg, group=mesh.get_group("dp"))
+            avg_loss = avg.item()
+            dist_losses.append(avg_loss)
             if rank == 0:
                 gt_str = (
                     f"  gt loss={gt_losses[step]:.6f}"
@@ -139,11 +144,11 @@ def main():
                     else ""
                 )
                 diff_str = (
-                    f"  |diff|={abs(avg_loss.item() - gt_losses[step]):.2e}"
+                    f"  |diff|={abs(avg_loss - gt_losses[step]):.2e}"
                     if gt_losses is not None
                     else ""
                 )
-                print(f"[step {step}] dist loss={avg_loss.item():.6f}{gt_str}{diff_str}")
+                print(f"[step {step}] dist loss={avg_loss:.6f}{gt_str}{diff_str}")
 
         # ---- ground truth 对比/保存 (只在 rank0 写文件; 对比各 rank 一致) ----
         if gt_losses is not None:

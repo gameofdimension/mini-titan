@@ -21,6 +21,10 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py \
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --sp
 
 # 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
+
+# 3. 系统化验证 (见下"回归验证"): GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
+examples/spmd_types_demo/verify.sh --quick   # ~20 分钟
+examples/spmd_types_demo/verify.sh --full    # ~55 分钟
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 4 --tp 1  # 纯 Zero-1
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4  # 纯 TP
@@ -193,23 +197,47 @@ ag/ar 共享一条 NCCL 流、内核串行, 未观察到问题——**跨组同�
 ~106 个/步 no-op ag, 与 tp 组 all_reduce 交错); dp2xtp2 ~25%(优化器
 dp 组 ag x 模型 tp 组 ar); dp4xtp1 与 `--sp` 未观察到(只有同组 ag/ar)。
 
-**本 demo 的对策**(`train.py` 的 `Zero1AdamW`): (1) size-1 轴的 no-op
-通信本地直通(与 spmd_types 自身 `_AllReduce` 的 world_size==1 短路同理);
-(2) 优化器的梯度 reduce-scatter / 参数 all-gather 两条传输用裸
-`torch.distributed`, 类型标注仍在边界(`{dp:P}` -> `{dp:S(0)}`/`{dp:R}`),
-数学等价、逐位一致, 待上游修复后可换回 `spmd.redistribute`。模型路径
-(纯 all_reduce)不受影响、保持 funcol。值得向 pytorch 报 issue(可附本
-demo 与上述 A/B 表作为 reproducer)。
+**本 demo 的对策**: (1) size-1 轴的 no-op 通信本地直通(与 spmd_types
+自身 `_AllReduce` 的 world_size==1 短路同理); (2) 优化器的梯度
+reduce-scatter / 参数 all-gather 两条传输(`train.py`)与 (3) 逐步 loss
+汇总的 all_reduce(`spmd_demo.py` 的 avg_loss, dp 组仅存的 funcol 调用)
+改用裸 `torch.distributed` —— 经此 demo 里任意两组 funcol 通信都只在
+单一进程组内(tp 组), 不再有跨组在飞。类型标注仍在输入边界(`{dp:P}`),
+数学等价、逐位一致, 待上游修复后可换回 `spmd.redistribute`。值得向
+pytorch 报 issue(可附本 demo 与上述 A/B 表作为 reproducer)。
 
 ## 验证结论
 
-正式版 torch 2.14.1 + float64 + 确定性内核 + 上述对策后, 与单卡
-ground truth(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8), 全部 1.78e-15
-(float64 重结合噪声, 运行间逐位一致):
+### 回归验证 (verify.sh)
 
-- dp2 x tp2 (默认): 6/6; dp1 x tp4 (纯 TP + 词表/loss 并行): 3/3 (修复
-  前另有 6/6 验证);
-- dp4 x tp1 (纯 Zero-1): 2/2; dp1 x tp2 + `--sp` (序列并行): 6/6。
+偶发失败靠"跑一次没挂"是不够的: 对 ~25% 的失败率, 连跑 2 次全过的概率
+有 56%. `verify.sh` 把验证固化成三件事:
+
+1. **GT 自检**: 每次重新生成单卡 ground truth, 并重放一次对比(抓单卡
+   自身的不确定性);
+2. **拓扑矩阵 soak**: 历史出过偶发失败的配置(hot: dp2xtp2 / dp1xtp4 /
+   dp2xtp2+sp)多轮重跑, 稳定配置(stable: dp4xtp1 / 各 --sp / typecheck
+   off)抽查; 次数按零失败 soak 的漏检率定 —— `--quick` hot=8/stable=3
+   (对 25% 失败率漏检 ~10%), `--full` hot=20/stable=8 (对 10% 失败率
+   漏检 ~12%);
+3. **run-to-run 一致性**: 同配置所有 PASS 运行的逐步 loss 必须逐位相同,
+   否则视为 FAIL(单卡确定性内核被破坏也会在这里暴露).
+
+任一失败即退出码非零, 可直接挂 CI.
+
+### 结果
+
+`verify.sh --full` 一轮(94 次运行): 全配置 PASS, 逐步 loss 与单卡
+ground truth 偏差均为 1.78e-15(float64 重结合噪声), 且同配置所有运行
+的 loss 轨迹逐位相同:
+
+| 配置 | 结果 | 修复前偶发失败率 |
+|---|---|---|
+| dp2xtp2 / dp2xtp2+sp (hot, x20) | 20/20 + 20/20 | ~25%/次 (size-1 短路后仍 ~12%) |
+| dp1xtp4 (hot, x20) | 20/20 | ~50%/次 (优化器 world-1 ag 时代) |
+| dp4xtp1 / dp1xtp2+sp / dp1xtp4+sp / dp2xtp2 typecheck off (x8) | 8/8 x4 | 未观察到 |
+
+(verify.sh 对共享机器的偶发端口占用自动换端口重试, 不计入结果。)
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。
