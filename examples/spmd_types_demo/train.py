@@ -71,6 +71,7 @@ class Zero1AdamW:
         #    开着 typecheck 时 backward 会自动标好; 关闭时这条 assert 补上.
         tp_group = self.mesh.get_group("tp")
         tp_gt1 = dist.get_world_size(tp_group) > 1
+        dp_gt1 = self.dp_size > 1
         for p, view in self.shards:
             g = p.grad.contiguous()
             spmd.assert_type(g, {"dp": spmd.P})
@@ -80,16 +81,26 @@ class Zero1AdamW:
             # 机制完成同一件事). 非 SP 时此类参数标 I, 梯度天然相同, 跳过.
             if tp_gt1 and spmd.maybe_get_axis_local_type(p, "tp") is spmd.R:
                 g = spmd.redistribute(g, "tp", src=spmd.P, dst=spmd.I)
-            view.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.S(0))
+            if dp_gt1:
+                view.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.S(0))
+            else:
+                # size-1 轴上 reduce_scatter 是恒等映射, 本地直通, 不发集合
+                # 通信. 这不只是省事: torch 2.14.1 / NCCL 2.30.7 对 1-rank
+                # 组的 functional-collectives 路径有偶发内存污染 (见 README
+                # "运行环境注意事项"), size-1 短路同时是正确性兜底.
+                view.grad = g
             p.grad = None  # 避免下一步 backward 累加
         # 2) 原生 AdamW 只更新各 rank 的参数切片 (原地写穿到参数存储)
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
         # 3) all-gather 更新后的参数切片, 回填成完整复制副本
-        with torch.no_grad():
-            for p, view in self.shards:
-                p_full = spmd.redistribute(view, "dp", src=spmd.S(0), dst=spmd.R)
-                p.data.copy_(p_full)
+        #    dp==1 时 view 覆盖整个参数, opt.step() 已原地写穿, 无需回填
+        #    (同理不发 size-1 轴的集合通信).
+        if dp_gt1:
+            with torch.no_grad():
+                for p, view in self.shards:
+                    p_full = spmd.redistribute(view, "dp", src=spmd.S(0), dst=spmd.R)
+                    p.data.copy_(p_full)
 
 
 @contextlib.contextmanager

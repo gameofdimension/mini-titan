@@ -65,8 +65,10 @@ def main():
         )
 
     assert "dev" not in torch.__version__, (
-        f"当前 torch {torch.__version__} 是 nightly 版本, 其 functional collectives "
-        "的异步竞态会让 Zero-1 路径稳定出错(dp4 6/6 复现). 请使用正式版 torch."
+        f"当前 torch {torch.__version__} 是 nightly 版本, 本 demo 只在正式版 "
+        "torch 上验证过 (2.14.1/NCCL 2.30.7 有一个 1-rank 组 funcol "
+        "all_gather 的偶发内存污染问题, 已用 size-1 轴短路绕开, 见 README "
+        "环境说明)."
     )
     dist.init_process_group(backend="nccl")
     # CUDA 上部分内核默认非确定(如 embedding 反向的 atomicAdd 累加顺序).

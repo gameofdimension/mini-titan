@@ -165,27 +165,45 @@ dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, �
 
 ## 环境说明
 
-需要正式版 torch(入口处有版本断言, nightly 会直接报错): torch 的
-`AsyncCollectiveTensor.wait()` 存在间歇性竞态——连续同尺寸集合通信时消费侧
-可能读到分配器复用的上一个结果的缓冲区。同一份 demo(float64 + 确定性内核)
-实测: **词表/loss 并行版本每步的 all_reduce 次数更多, 竞态命中率随之升高,
-默认配置 dp2xtp2 也会偶发失败(实测 3/4, 幅度 1e-8~1e-3 随运行变化; 同代码
-换同步集合通信后 4/4 逐位一致, 确认是竞态而非逻辑错误)**; Zero-1 路径在
-nightly 上必现(6/6)、正式版上未见失败(9/9)。两版捆绑 CUDA/NCCL 相同
-(13.0/2.30.7), Python 层等价, 问题在 pytorch 自身 C++ 层。**在 torch 修复
-前, ground truth 对比出现偶发 FAIL 属上游问题, 重跑即可分辨**; 已知相关
-issue: [pytorch#133421](https://github.com/pytorch/pytorch/issues/133421)。
+需要正式版 torch(入口处有版本断言, nightly 会直接报错)。
+
+**已定位的上游 bug(正式版 torch 2.14.1 + NCCL 2.30.7)**: 对
+`world_size == 1` 的 NCCL 进程组调用 functional collectives 的
+`all_gather`, 会间歇性污染**同时在飞的其他异步集合通信的输出**(在某个
+16MB all_reduce 结果里留下一段 512B~1KB 的陈旧内存, 下游 loss 偏差
+1e-5~1e-4)。定位过程的 A/B 证据:
+
+- 同代码仅加 `CUDA_LAUNCH_BLOCKING=1`: 3/3 逐位 PASS; 不加则 ~50% FAIL
+  (PASS 的运行彼此逐位一致, FAIL 的幅度随运行变化 → 竞态而非逻辑错误);
+- `TORCH_NCCL_BLOCKING_WAIT=1`、集合通信前 `torch.cuda.synchronize()`
+  均不修复 → 不是输出消费侧的同步问题;
+- 换无别名 out-of-place 裸 `dist.*` 集合通信(类型语义不变): 8/8 PASS;
+- 只跳过 size-1 轴的 `all_gather`: 4/4 PASS; 只跳过 size-1 轴的
+  `reduce_scatter`: 仍 3/4 FAIL → 触发点唯一指向 1-rank 组上的 all_gather。
+
+机理: PGNCCL 对 1-rank 的 reduce_scatter 有 `copy_` 旁路(见
+[pytorch#168092](https://github.com/pytorch/pytorch/issues/168092),
+NCCL 单 rank 路径曾静默丢尾部元素), 但 1-rank 的 all_gather **没有**旁路,
+仍走 NCCL 单 rank 内核; 该路径在与多 rank 异步集合通信交错时会偶发写坏
+其他通信的缓冲区。
+
+**本 demo 的对策**(`train.py` 的 `Zero1AdamW`): size-1 轴上的集合通信是
+恒等映射, 直接本地直通、不发通信——与 spmd_types 自身 `_AllReduce` 已有的
+world_size==1 短路一致, 既是免通信优化也是正确性兜底。修复后全部配置
+逐位稳定(见下)。剩余暴露面: 其他依赖方若对 1-rank 组发 funcol all_gather
+仍会踩中, 值得向 pytorch 报 issue(可附本 demo 与上述 A/B 作为 reproducer)。
 
 ## 验证结论
 
-正式版 torch 2.14.1 + float64 + 确定性内核下, 与单卡 ground truth
-(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
+正式版 torch 2.14.1 + float64 + 确定性内核 + size-1 轴短路后, 与单卡
+ground truth(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
 
-- 各配置在竞态未命中时均逐位/重结合级一致 (0.00e+00 或 1.78e-15);
-  同步集合通信下全过, 确认分布式逻辑正确 (含 --sp)
-- dp4 x tp1 (纯 Zero-1): 0.00e+00, 逐位一致 (9/9 次稳定)
-- 含 tp>=2 的配置 (dp2xtp2 / dp1xtp4, 含 --sp): 受上游 funcol 竞态影响
-  偶发 FAIL, 见"环境说明"; --sp 使每步集合通信数近乎翻倍, 命中率更高
+- dp1 x tp4 (纯 TP, 含词表/loss 并行): 1.78e-15, 6/6 次稳定
+- dp2 x tp2 (默认): 1.78e-15; dp1 x tp2 + `--sp` (序列并行): 1.78e-15
+- dp4 x tp1 (纯 Zero-1): 1.78e-15
+
+(1.78e-15 为 float64 下集合通信求和顺序差异的重结合噪声, 运行间逐位一致;
+修复前 dp1xtp4 配置 ~50% 运行被上述上游 bug 打出 1e-5~1e-4 偏差。)
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。
