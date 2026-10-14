@@ -30,6 +30,8 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --backfill spm
 examples/spmd_types_demo/verify.sh --quick   # ~25 分钟
 examples/spmd_types_demo/verify.sh --full    # ~70 分钟
 # 共享机器上指定空闲卡: GPUS=2,3,4,5 verify.sh --quick (不设则继承当前可见卡)
+# 上游 bug 复现臂(信息性, 不计入门禁; 上游修复后应翻转为 0/N):
+verify.sh --repro            # 或 N_REPRO=4 verify.sh --repro 调轮数
 
 # 4. 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off

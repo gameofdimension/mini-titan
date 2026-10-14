@@ -12,15 +12,28 @@
 # 用法 (需 4 张可见的空闲 GPU; 共享机器上建议 GPUS=... 指定空闲卡):
 #   ./verify.sh --quick   # ~25 分钟 (hot=8/stable=3, 共 ~40 次)
 #   ./verify.sh --full    # ~70 分钟 (hot=20/stable=8, 共 ~120 次)
+#   ./verify.sh --repro   # 只跑上游 bug 复现臂 (~10 分钟, 信息性, 不计入门禁;
+#                         #   N_REPRO=4 verify.sh --repro 可调轮数)
+#   ./verify.sh --quick --repro   # 矩阵 + 复现臂
 #   TORCHRUN=/path/to/torchrun ./verify.sh --quick   # 指定解释器
-set -u
+set -xeuo pipefail
 
-MODE=full
-case "${1:-}" in
-  --quick) MODE=quick ;;
-  --full) MODE=full ;;
-  *) echo "用法: $0 --quick|--full" >&2; exit 2 ;;
-esac
+MODE=""
+REPRO=0
+for _a in "$@"; do
+  case "$_a" in
+    --quick) MODE=quick ;;
+    --full) MODE=full ;;
+    --repro) REPRO=1 ;;
+    *) echo "用法: $0 --quick|--full [--repro]" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$MODE" ] && [ "$REPRO" -eq 0 ]; then
+  echo "用法: $0 --quick|--full [--repro]" >&2; exit 2
+fi
+# --repro 单独运行时只跑复现臂, 不跑矩阵; 与 --quick/--full 组合则两者都跑
+RUN_MATRIX=1
+if [ -z "$MODE" ]; then RUN_MATRIX=0; MODE=quick; fi
 TORCHRUN="${TORCHRUN:-torchrun}"
 DEMO="$(cd "$(dirname "$0")" && pwd)/spmd_demo.py"
 STEPS=6
@@ -70,16 +83,46 @@ run() {
   [ "${verdict:-}" = PASS ]
 }
 
-echo "[verify] mode=$MODE hot=$N_HOT stable=$N_STA GPUs=${GPUS:-inherit} GT=$GT"
-echo "[verify] 1/3 生成单卡 ground truth (dp1xtp1)"
+echo "[verify] mode=$MODE hot=$N_HOT stable=$N_STA repro=$REPRO GPUs=${GPUS:-inherit} GT=$GT"
+echo "[verify] 生成单卡 ground truth (dp1xtp1)"
 SAVE=1
 run gt_gen 1 --dp 1 --tp 1 --save-losses "$GT" || exit 1
 unset SAVE
-echo "[verify] 2/3 GT 重放自检 (单卡 run-to-run)"
+
+FAILED=0
+if [ "$REPRO" -eq 1 ]; then
+  # 上游异步 all_gather 污染的复现臂: 信息性统计, 不影响退出码.
+  # dp1xtp4 + --backfill spmd + 每卡并发矩阵乘负载 —— 修复前期望观察到
+  # FAIL(命中率随机器忙闲波动); 上游修复后应恒为 0, 即为切换 --backfill
+  # 默认值的验收判据.
+  PY="${TORCHRUN%/*}/python"
+  N_REPRO="${N_REPRO:-6}"
+  echo "[repro] dp1xtp4 --backfill spmd + 负载 x$N_REPRO (信息性, 不计入门禁)"
+  for i in $(seq "$N_REPRO"); do
+    lpids=""
+    for k in 0 1 2 3; do
+      "$PY" -c "
+import time
+import torch
+torch.cuda.set_device($k)
+a = torch.randn(2048, 2048, device='cuda', dtype=torch.float64)
+t0 = time.time()
+while time.time() - t0 < 120:
+    a = a @ a * 1e-10 + 1.0
+    torch.cuda.synchronize()
+" & lpids="$lpids $!"
+    done
+    sleep 1
+    # 期望 FAIL: 必须 || true, 否则 set -e 会在 demo 的 assert 处打死脚本
+    run "repro_backfill_spmd" 4 --dp 1 --tp 4 --backfill spmd --expect-losses "$GT" || true
+    for p_ in $lpids; do kill "$p_" 2>/dev/null || true; done
+  done
+fi
+if [ "$RUN_MATRIX" = 1 ]; then
+echo "[verify] GT 重放自检 (单卡 run-to-run)"
 run gt_replay 1 --dp 1 --tp 1 --expect-losses "$GT" || exit 1
 
-echo "[verify] 3/3 拓扑矩阵"
-FAILED=0
+echo "[verify] 拓扑矩阵"
 # hot: 历史上出过偶发失败的组合
 for i in $(seq "$N_HOT"); do
   run "dp2xtp2"          4 --dp 2 --tp 2 --expect-losses "$GT" || FAILED=1
@@ -95,12 +138,17 @@ for i in $(seq "$N_STA"); do
   run "dp2xtp2_nock"     4 --dp 2 --tp 2 --typecheck off --expect-losses "$GT" || FAILED=1
   run "dp2xtp2_ddp_sp"   4 --dp 2 --tp 2 --opt ddp --sp --expect-losses "$GT" || FAILED=1
 done
+fi  # MODE 矩阵结束
 
 echo
 echo "[summary]"
 for v in "$WORK"/*.verdicts; do
   tag="$(basename "$v" .verdicts)"
   total=$(wc -l < "$v"); pass=$(grep -c '^PASS' "$v" || true)
+  if [ "$tag" = repro_backfill_spmd ]; then
+    printf '  %-20s %s/%s corrupted (复现臂, 信息性)\n' "$tag" "$((total - pass))" "$total"
+    continue
+  fi
   # run-to-run 一致性: 同配置所有运行的逐步 loss 必须完全相同
   uniq_steps="$(sort -u "$WORK/${tag}.steps" | grep -c . || true)"
   consistent=OK; [ "$uniq_steps" -gt 1 ] && consistent="INCONSISTENT($uniq_steps)"
