@@ -167,43 +167,49 @@ dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, �
 
 需要正式版 torch(入口处有版本断言, nightly 会直接报错)。
 
-**已定位的上游 bug(正式版 torch 2.14.1 + NCCL 2.30.7)**: 对
-`world_size == 1` 的 NCCL 进程组调用 functional collectives 的
-`all_gather`, 会间歇性污染**同时在飞的其他异步集合通信的输出**(在某个
-16MB all_reduce 结果里留下一段 512B~1KB 的陈旧内存, 下游 loss 偏差
-1e-5~1e-4)。定位过程的 A/B 证据:
+**已定位的上游 bug(正式版 torch 2.14.1 + NCCL 2.30.7)**: functional
+collectives 中, **分属不同进程组**的 `all_gather` 与 `all_reduce` 在同时
+在飞时, 前者会偶发污染后者的输出——被污染的 all_reduce 结果里留有一段
+512B~1KB 的连续陈旧内存, 下游 loss 偏差 1e-5~1e-4, 且随运行变化(PASS 的
+运行彼此逐位一致 → 竞态而非逻辑错误)。与 world 大小无关; 同一进程组内的
+ag/ar 共享一条 NCCL 流、内核串行, 未观察到问题——**跨组同时在飞是必要
+条件**。按算子族替换为裸 `dist.*` 的 A/B 证据(dp2xtp2, 各 4~6 次):
 
-- 同代码仅加 `CUDA_LAUNCH_BLOCKING=1`: 3/3 逐位 PASS; 不加则 ~50% FAIL
-  (PASS 的运行彼此逐位一致, FAIL 的幅度随运行变化 → 竞态而非逻辑错误);
-- `TORCH_NCCL_BLOCKING_WAIT=1`、集合通信前 `torch.cuda.synchronize()`
-  均不修复 → 不是输出消费侧的同步问题;
-- 换无别名 out-of-place 裸 `dist.*` 集合通信(类型语义不变): 8/8 PASS;
-- 只跳过 size-1 轴的 `all_gather`: 4/4 PASS; 只跳过 size-1 轴的
-  `reduce_scatter`: 仍 3/4 FAIL → 触发点唯一指向 1-rank 组上的 all_gather。
+| 替换对象(其余保持 funcol) | 结果 |
+|---|---|
+| `all_gather` -> 裸 dist | 6/6 PASS |
+| `reduce_scatter` -> 裸 dist(ag 仍 funcol) | 3/6 FAIL |
+| `all_reduce` -> 裸 dist(ag 仍 funcol) | 4/4 PASS(无可污染对象) |
+| 全部 -> 裸 dist | 8/8 PASS |
+| 仅加 `CUDA_LAUNCH_BLOCKING=1` | 3/3 PASS |
 
-机理: PGNCCL 对 1-rank 的 reduce_scatter 有 `copy_` 旁路(见
+`TORCH_NCCL_BLOCKING_WAIT=1`、通信前 `torch.cuda.synchronize()` 均不修复
+→ 不是消费侧同步问题, 是 funcol/PGNCCL 异步机制内部的缺陷(具体 C++ 断点
+未逐行定位; NCCL 单 rank 路径有静默丢元素前科
 [pytorch#168092](https://github.com/pytorch/pytorch/issues/168092),
-NCCL 单 rank 路径曾静默丢尾部元素), 但 1-rank 的 all_gather **没有**旁路,
-仍走 NCCL 单 rank 内核; 该路径在与多 rank 异步集合通信交错时会偶发写坏
-其他通信的缓冲区。
+但本问题不限于 1-rank 组)。
 
-**本 demo 的对策**(`train.py` 的 `Zero1AdamW`): size-1 轴上的集合通信是
-恒等映射, 直接本地直通、不发通信——与 spmd_types 自身 `_AllReduce` 已有的
-world_size==1 短路一致, 既是免通信优化也是正确性兜底。修复后全部配置
-逐位稳定(见下)。剩余暴露面: 其他依赖方若对 1-rank 组发 funcol all_gather
-仍会踩中, 值得向 pytorch 报 issue(可附本 demo 与上述 A/B 作为 reproducer)。
+各配置的实测命中率(修复前): dp1xtp4 ~50%(优化器在 size-1 dp 轴上多发
+~106 个/步 no-op ag, 与 tp 组 all_reduce 交错); dp2xtp2 ~25%(优化器
+dp 组 ag x 模型 tp 组 ar); dp4xtp1 与 `--sp` 未观察到(只有同组 ag/ar)。
+
+**本 demo 的对策**(`train.py` 的 `Zero1AdamW`): (1) size-1 轴的 no-op
+通信本地直通(与 spmd_types 自身 `_AllReduce` 的 world_size==1 短路同理);
+(2) 优化器的梯度 reduce-scatter / 参数 all-gather 两条传输用裸
+`torch.distributed`, 类型标注仍在边界(`{dp:P}` -> `{dp:S(0)}`/`{dp:R}`),
+数学等价、逐位一致, 待上游修复后可换回 `spmd.redistribute`。模型路径
+(纯 all_reduce)不受影响、保持 funcol。值得向 pytorch 报 issue(可附本
+demo 与上述 A/B 表作为 reproducer)。
 
 ## 验证结论
 
-正式版 torch 2.14.1 + float64 + 确定性内核 + size-1 轴短路后, 与单卡
-ground truth(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
+正式版 torch 2.14.1 + float64 + 确定性内核 + 上述对策后, 与单卡
+ground truth(`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8), 全部 1.78e-15
+(float64 重结合噪声, 运行间逐位一致):
 
-- dp1 x tp4 (纯 TP, 含词表/loss 并行): 1.78e-15, 6/6 次稳定
-- dp2 x tp2 (默认): 1.78e-15; dp1 x tp2 + `--sp` (序列并行): 1.78e-15
-- dp4 x tp1 (纯 Zero-1): 1.78e-15
-
-(1.78e-15 为 float64 下集合通信求和顺序差异的重结合噪声, 运行间逐位一致;
-修复前 dp1xtp4 配置 ~50% 运行被上述上游 bug 打出 1e-5~1e-4 偏差。)
+- dp2 x tp2 (默认): 6/6; dp1 x tp4 (纯 TP + 词表/loss 并行): 3/3 (修复
+  前另有 6/6 验证);
+- dp4 x tp1 (纯 Zero-1): 2/2; dp1 x tp2 + `--sp` (序列并行): 6/6。
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。

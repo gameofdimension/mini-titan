@@ -33,6 +33,16 @@ class Zero1AdamW:
 
     注: 切片视图共享参数 dtype (本 demo 全 fp32). 生产级混合精度 Zero-1
     (如 DeepSpeed) 会把 fp32 master 权重放进分片状态, 这里为教学从简.
+
+    _dp_bare_note: 梯度 reduce-scatter / 参数 all-gather 这两条传输刻意用
+    裸 ``torch.distributed`` 而不是 ``spmd.redistribute``: torch 2.14.1 的
+    functional collectives 中, 分属**不同进程组**的 all_gather 与 all_reduce
+    在同时在飞时, 前者会偶发污染后者的输出缓冲区(一段 512B~1KB 的陈旧内存;
+    本配置里优化器的 ag 在 dp 组、模型的 ar 在 tp 组, 命中率 ~25%/run).
+    裸 dist 走当前流同步语义, 与之等价且逐位一致(见 README "环境说明"的
+    A/B 证据). 类型语义仍在边界上表达: 输入侧 ``assert_type {dp: P}``,
+    输出侧 ``assert_type {dp: S(0)}/{dp: R}``. 待上游修复后可换回
+    ``spmd.redistribute``.
     """
 
     def __init__(
@@ -46,6 +56,7 @@ class Zero1AdamW:
         weight_decay: float = 0.0,
     ):
         dp_pg = mesh.get_group("dp")
+        self.dp_pg = dp_pg
         self.mesh = mesh
         self.dp_rank = dist.get_rank(dp_pg)
         self.dp_size = dist.get_world_size(dp_pg)
@@ -82,25 +93,30 @@ class Zero1AdamW:
             if tp_gt1 and spmd.maybe_get_axis_local_type(p, "tp") is spmd.R:
                 g = spmd.redistribute(g, "tp", src=spmd.P, dst=spmd.I)
             if dp_gt1:
-                view.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.S(0))
+                # 见 _dp_bare_note: 这两条传输用裸 dist 而不是 spmd.redistribute
+                shard = torch.empty(view.shape, dtype=g.dtype, device=g.device)
+                dist.reduce_scatter_tensor(shard, g, group=self.dp_pg)
+                view.grad = spmd.assert_type(shard, {"dp": spmd.S(0)})
             else:
                 # size-1 轴上 reduce_scatter 是恒等映射, 本地直通, 不发集合
-                # 通信. 这不只是省事: torch 2.14.1 / NCCL 2.30.7 对 1-rank
-                # 组的 functional-collectives 路径有偶发内存污染 (见 README
-                # "运行环境注意事项"), size-1 短路同时是正确性兜底.
+                # 通信 (spmd_types 自己的 _AllReduce 对 world_size==1 也是
+                # 这么短路的).
                 view.grad = g
             p.grad = None  # 避免下一步 backward 累加
         # 2) 原生 AdamW 只更新各 rank 的参数切片 (原地写穿到参数存储)
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
         # 3) all-gather 更新后的参数切片, 回填成完整复制副本
-        #    dp==1 时 view 覆盖整个参数, opt.step() 已原地写穿, 无需回填
-        #    (同理不发 size-1 轴的集合通信).
+        #    dp==1 时 view 覆盖整个参数, opt.step() 已原地写穿, 无需回填.
         if dp_gt1:
             with torch.no_grad():
                 for p, view in self.shards:
-                    p_full = spmd.redistribute(view, "dp", src=spmd.S(0), dst=spmd.R)
-                    p.data.copy_(p_full)
+                    full = torch.empty(
+                        view.shape[0] * self.dp_size, *view.shape[1:],
+                        dtype=view.dtype, device=view.device,
+                    )
+                    dist.all_gather_into_tensor(full, view, group=self.dp_pg)
+                    p.data.copy_(spmd.assert_type(full, {"dp": spmd.R}))
 
 
 @contextlib.contextmanager

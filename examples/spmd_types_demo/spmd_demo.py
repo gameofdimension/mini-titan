@@ -66,9 +66,9 @@ def main():
 
     assert "dev" not in torch.__version__, (
         f"当前 torch {torch.__version__} 是 nightly 版本, 本 demo 只在正式版 "
-        "torch 上验证过 (2.14.1/NCCL 2.30.7 有一个 1-rank 组 funcol "
-        "all_gather 的偶发内存污染问题, 已用 size-1 轴短路绕开, 见 README "
-        "环境说明)."
+        "torch 上验证过 (2.14.1/NCCL 2.30.7 的 funcol 存在跨进程组 "
+        "all_gather x all_reduce 的偶发内存污染, 优化器传输已改裸 dist 绕开, "
+        "见 README 环境说明)."
     )
     dist.init_process_group(backend="nccl")
     # CUDA 上部分内核默认非确定(如 embedding 反向的 atomicAdd 累加顺序).
