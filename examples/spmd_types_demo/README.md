@@ -17,6 +17,9 @@ torchrun --nproc_per_node 1 examples/spmd_types_demo/spmd_demo.py \
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py \
     --expect-losses /tmp/gt.json
 
+# 序列并行 (需 tp > 1): 残差流沿 token 维切在 tp
+torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --sp
+
 # 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 4 --tp 1  # 纯 Zero-1
@@ -79,6 +82,28 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
   上游梯度`, 零通信**; `spmd_typecheck` 静态钩子声明类型契约
   (`logits S(-1)@tp, labels I@tp -> 结果 I@tp`)。通信量 O(token 数),
   而非先拼完整 logits 的 O(token 数 x vocab)。
+
+### 序列并行 (`--sp`, 需 tp > 1)
+
+Megatron 式序列并行: TP 区(attn/mlp)之间, 残差流沿 token 维(dim 0)切在
+tp 轴 (`{tp: S(0)}`), TP 区内部才归拢成完整序列。边界通信(对齐 torchtitan):
+
+| 边界 | 无 SP | 开 SP (`--sp`) |
+|---|---|---|
+| TP 区入口 | `I -> R`(forward no-op, backward all-reduce) | `S(0) -> R` all-gather(backward reduce-scatter) |
+| TP 区出口 | `P -> I` all-reduce(backward no-op) | `P -> S(0)` reduce-scatter(backward all-gather) |
+| RMSNorm 权重类型 | `{tp: I}` | `{tp: R}`(torchtitan `pre_lm_head_norm_config`: I 只能与 I 混合, SP 下激活是 V/S(0), 权重须换成可混合的 R) |
+
+两个 SP 特有的坑(demo 实测踩过):
+
+1. **复制参数作用在序列分片上时, 梯度在 tp 上是部分和**: RMSNorm 权重开 SP
+   后每个 tp rank 只对自己持有的序列分片算梯度, 必须 cross-tp all-reduce
+   (R 类型"梯度按 P 处理"的定义场景; torchtitan 由 DTensor/FSDP 的梯度
+   机制完成)。demo 在 `Zero1AdamW.step` 里对标 `{tp: R}` 的参数先做
+   `redistribute(P, I)` 再走 dp 路径。症状: step 0 逐位正确、之后从 1e-7
+   级种子逐步放大。
+2. **形状解析须在入口 all-gather 之后**: 开 SP 时注意力输入是 token 维
+   分片, `B, T = x.shape` 要在 gather 成完整 batch 之后取。
 
 ### 3. Zero-1 优化器 (ZeRO stage 1 + AdamW)
 
@@ -157,10 +182,10 @@ issue: [pytorch#133421](https://github.com/pytorch/pytorch/issues/133421)。
 (`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
 
 - 各配置在竞态未命中时均逐位/重结合级一致 (0.00e+00 或 1.78e-15);
-  同步集合通信下 4/4 全过, 确认分布式逻辑正确
+  同步集合通信下全过, 确认分布式逻辑正确 (含 --sp)
 - dp4 x tp1 (纯 Zero-1): 0.00e+00, 逐位一致 (9/9 次稳定)
-- 含 tp>=2 的配置 (dp2xtp2 / dp1xtp4): 受上游 funcol 竞态影响偶发 FAIL,
-  见"环境说明"
+- 含 tp>=2 的配置 (dp2xtp2 / dp1xtp4, 含 --sp): 受上游 funcol 竞态影响
+  偶发 FAIL, 见"环境说明"; --sp 使每步集合通信数近乎翻倍, 命中率更高
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。

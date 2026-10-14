@@ -46,6 +46,7 @@ class Zero1AdamW:
         weight_decay: float = 0.0,
     ):
         dp_pg = mesh.get_group("dp")
+        self.mesh = mesh
         self.dp_rank = dist.get_rank(dp_pg)
         self.dp_size = dist.get_world_size(dp_pg)
         self.shards: list[tuple[nn.Parameter, torch.Tensor]] = []
@@ -68,9 +69,17 @@ class Zero1AdamW:
         # 1) 梯度 reduce-scatter: 每 rank 得到自己切片的全局归约梯度.
         #    R 参数的梯度在数学上是部分和(P): 各 rank 的 microbatch 不同.
         #    开着 typecheck 时 backward 会自动标好; 关闭时这条 assert 补上.
+        tp_group = self.mesh.get_group("tp")
+        tp_gt1 = dist.get_world_size(tp_group) > 1
         for p, view in self.shards:
             g = p.grad.contiguous()
             spmd.assert_type(g, {"dp": spmd.P})
+            # 序列并行: 复制参数(标 {tp: R}, 如 RMSNorm 权重)作用在序列分片
+            # 上, 每个 tp rank 只算出自己分片那份的部分和梯度, 必须先跨 tp
+            # 归约 (R 的梯度按定义是 P; torchtitan 由 DTensor/FSDP 的梯度
+            # 机制完成同一件事). 非 SP 时此类参数标 I, 梯度天然相同, 跳过.
+            if tp_gt1 and spmd.maybe_get_axis_local_type(p, "tp") is spmd.R:
+                g = spmd.redistribute(g, "tp", src=spmd.P, dst=spmd.I)
             view.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.S(0))
             p.grad = None  # 避免下一步 backward 累加
         # 2) 原生 AdamW 只更新各 rank 的参数切片 (原地写穿到参数存储)

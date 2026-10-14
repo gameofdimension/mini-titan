@@ -44,6 +44,10 @@ def main():
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--dp", type=int, default=2)
     parser.add_argument("--tp", type=int, default=2)
+    parser.add_argument(
+        "--sp", action="store_true",
+        help="开启序列并行: 残差流沿 token 维切在 tp (需 tp > 1)",
+    )
     parser.add_argument("--save-losses", help="把逐步 loss 轨迹存为 JSON (用作 ground truth)")
     parser.add_argument(
         "--expect-losses",
@@ -77,11 +81,13 @@ def main():
     cfg = Config()
 
     assert args.dp * args.tp == dist.get_world_size(), "world_size 必须等于 dp*tp"
+    assert not args.sp or args.tp > 1, "序列并行(--sp)需要 tp > 1"
     mesh = init_device_mesh("cuda", (args.dp, args.tp), mesh_dim_names=("dp", "tp"))
     dp_size, tp_size = args.dp, args.tp
 
     if rank == 0:
-        print(f"[demo] mesh: dp={dp_size} x tp={tp_size}, typecheck={args.typecheck}")
+        print(f"[demo] mesh: dp={dp_size} x tp={tp_size}, typecheck={args.typecheck}, "
+              f"sp={args.sp}")
         print(f"[demo] 模型: dim={cfg.dim} layers={cfg.n_layers} heads={cfg.n_heads} "
               f"vocab={cfg.vocab_size} | 全局 batch={cfg.global_batch} seq={cfg.seq_len}")
 
@@ -89,7 +95,7 @@ def main():
     with spmd.set_current_mesh(mesh):
         # 相同种子 -> 每个 rank 都有完全一致的初始权重
         state = build_full_state(cfg, device)
-        model = build_tp_model(cfg, state, mesh)
+        model = build_tp_model(cfg, state, mesh, args.sp)
         optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
 
         b_local = cfg.global_batch // dp_size
