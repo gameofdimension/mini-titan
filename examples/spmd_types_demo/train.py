@@ -54,7 +54,13 @@ class Zero1AdamW:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.0,
+        backfill: str = "dist",
     ):
+        # backfill: 第三步参数回填 all-gather 的发起方式.
+        #   "dist" (默认): 裸 dist 同步 —— 规避上游异步 all_gather 的污染;
+        #   "spmd": spmd 异步 —— 复现上游 bug / 修复后验证用.
+        assert backfill in ("dist", "spmd")
+        self.backfill = backfill
         dp_pg = mesh.get_group("dp")
         self.dp_pg = dp_pg
         self.mesh = mesh
@@ -100,17 +106,25 @@ class Zero1AdamW:
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
         # 3) all-gather 更新后的参数切片, 回填成完整复制副本.
-        #    唯一保留裸 dist 的一步: 交叉 A/B 对照判定它是唯一毒性点
-        #    (spmd/异步 ag: dp1xtp4+负载 13/13 FAIL; dist 同步 ag: 6/6 PASS,
-        #    两臂 rs 均为 spmd, 交替运行共享机器状态). 见 _dp_bare_note.
+        #    交叉 A/B 判定这是唯一毒性点 (spmd/异步 ag: dp1xtp4+负载
+        #    13/13 FAIL; dist 同步 ag: 6/6 PASS, 两臂 rs 均为 spmd).
+        #    默认 dist 规避; --backfill spmd 供复现/修复验证. 见 _dp_bare_note.
         with torch.no_grad():
             for p, view in self.shards:
-                full = torch.empty(
-                    view.shape[0] * self.dp_size, *view.shape[1:],
-                    dtype=view.dtype, device=view.device,
-                )
-                dist.all_gather_into_tensor(full, view, group=self.dp_pg)
-                p.data.copy_(spmd.assert_type(full, {"dp": spmd.R}))
+                if self.backfill == "spmd":
+                    p_full = spmd.redistribute(
+                        view, "dp", src=spmd.S(0), dst=spmd.R
+                    )
+                else:
+                    p_full = torch.empty(
+                        view.shape[0] * self.dp_size, *view.shape[1:],
+                        dtype=view.dtype, device=view.device,
+                    )
+                    dist.all_gather_into_tensor(
+                        p_full, view, group=self.dp_pg
+                    )
+                    p_full = spmd.assert_type(p_full, {"dp": spmd.R})
+                p.data.copy_(p_full)
 
 
 class DDPAdamW:

@@ -42,6 +42,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--typecheck", choices=["local", "off"], default="local")
     parser.add_argument(
+        "--backfill", choices=["dist", "spmd"], default="dist",
+        help="Zero-1 第三步参数回填 all-gather 的发起方式: dist=裸 dist 同步"
+             "(默认, 规避上游异步 all_gather 污染); spmd=spmd 异步 (复现"
+             "上游 bug / 修复后验证用, dp1xtp4 高负载下大概率 FAIL)",
+    )
+    parser.add_argument(
         "--opt", choices=["zero1", "ddp"], default="zero1",
         help="优化器通信形态: zero1 = 梯度 rs + 参数 ag (传输走裸 dist, 见 "
              "train.py); ddp = 梯度 all_reduce, spmd 全接管异步 (对上游 "
@@ -95,7 +101,8 @@ def main():
 
     if rank == 0:
         print(f"[demo] mesh: dp={dp_size} x tp={tp_size}, typecheck={args.typecheck}, "
-              f"sp={args.sp}, opt={args.opt}")
+              f"sp={args.sp}, opt={args.opt}"
+              + (f", backfill={args.backfill}" if args.opt == "zero1" else ""))
         print(f"[demo] 模型: dim={cfg.dim} layers={cfg.n_layers} heads={cfg.n_heads} "
               f"vocab={cfg.vocab_size} | 全局 batch={cfg.global_batch} seq={cfg.seq_len}")
 
@@ -107,7 +114,9 @@ def main():
         if args.opt == "ddp":
             optimizer = DDPAdamW(model, mesh, lr=cfg.lr)
         else:
-            optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
+            optimizer = Zero1AdamW(
+                model, mesh, lr=cfg.lr, backfill=args.backfill
+            )
 
         b_local = cfg.global_batch // dp_size
         dp_rank = mesh["dp"].get_local_rank()

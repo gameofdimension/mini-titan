@@ -23,6 +23,9 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --sp
 # DDP 形态优化器 (梯度 all_reduce, spmd 全接管异步; 对上游 rs/ag bug 免疫)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --opt ddp
 
+# 第三步参数回填走 spmd 异步 (复现上游 all_gather bug; 修复后可作验证开关)
+torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --backfill spmd
+
 # 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 
 # 3. 系统化验证 (见下"回归验证"): GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
@@ -203,9 +206,12 @@ FAIL 翻转为 6/6 PASS**; 反向(短路 rs、保留 ag)仍失败 —— **毒�
   `torch.distributed` 同步语义(类型标注保留在边界 `{dp: R}`), 数学等价、
   逐位一致;
 - `--opt ddp`: 通信只剩 all_reduce 的全 spmd 异步形态, 重火力 88/88;
-- 待上游修复后可把 ag 换回 `spmd.redistribute`; 值得向 pytorch 报 issue
-  (指向 `c10d/ProcessGroupNCCL` 异步 all_gather 路径; 复现材料: 单进程
-  单卡 + size-1 组 ag + GPU 争用, 判据为 run-to-run 分叉)。
+- `--backfill spmd|dist`(默认 dist): 第三步 all-gather 的发起方式开关,
+  也是上游 bug 的一键复现器 —— `--backfill spmd` 在 dp1xtp4 + GPU 争用
+  下大概率 FAIL; 上游修复后它应当翻转为全 PASS, 可作为修复验证;
+- 值得向 pytorch 报 issue(指向 `c10d/ProcessGroupNCCL` 异步 all_gather
+  路径; 复现材料: 单进程单卡 + size-1 组 ag + GPU 争用, 判据为
+  run-to-run 分叉)。
 
 
 ## 验证结论
