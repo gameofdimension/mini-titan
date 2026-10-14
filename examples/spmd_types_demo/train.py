@@ -34,14 +34,14 @@ class Zero1AdamW:
     注: 切片视图共享参数 dtype (本 demo 全 fp32). 生产级混合精度 Zero-1
     (如 DeepSpeed) 会把 fp32 master 权重放进分片状态, 这里为教学从简.
 
-    _dp_bare_note: 梯度 reduce-scatter / 参数 all-gather 这两条传输刻意用
-    裸 ``torch.distributed`` 而不是 ``spmd.redistribute``: torch 2.14.1 的
-    functional collectives 中, 分属**不同进程组**的 all_gather 与 all_reduce
-    在同时在飞时, 前者会偶发污染后者的输出缓冲区(一段 512B~1KB 的陈旧内存;
-    本配置里优化器的 ag 在 dp 组、模型的 ar 在 tp 组, 命中率 ~25%/run).
-    裸 dist 走当前流同步语义, 与之等价且逐位一致(见 README "环境说明"的
-    A/B 证据). 类型语义仍在边界上表达: 输入侧 ``assert_type {dp: P}``,
-    输出侧 ``assert_type {dp: S(0)}/{dp: R}``. 待上游修复后可换回
+    _dp_bare_note: 参数 all-gather 这一步刻意用裸 ``torch.distributed``
+    (同步语义) 而不是 ``spmd.redistribute``: torch 2.14.1/NCCL 2.30.7 的
+    异步集合通信路径上, world-1/微小高频形态的 all_gather 会偶发把一段
+    512B~1KB 的陈旧内存写进通信结果, 破坏 run-to-run 一致性. 交叉 A/B
+    (两臂 rs 均走 spmd, 交替运行共享机器状态, dp1xtp4+负载): spmd ag
+    13/13 FAIL, dist 同步 ag 6/6 PASS —— 毒性点唯一在 ag, rs 清白.
+    因此 rs 与 loss 汇总的 all_reduce 都走 spmd; 仅 ag 用裸 dist,
+    类型语义在边界表达 (``assert_type {dp: R}``). 待上游修复后可换回
     ``spmd.redistribute``.
     """
 
@@ -82,7 +82,6 @@ class Zero1AdamW:
         #    开着 typecheck 时 backward 会自动标好; 关闭时这条 assert 补上.
         tp_group = self.mesh.get_group("tp")
         tp_gt1 = dist.get_world_size(tp_group) > 1
-        dp_gt1 = self.dp_size > 1
         for p, view in self.shards:
             g = p.grad.contiguous()
             spmd.assert_type(g, {"dp": spmd.P})
@@ -92,31 +91,26 @@ class Zero1AdamW:
             # 机制完成同一件事). 非 SP 时此类参数标 I, 梯度天然相同, 跳过.
             if tp_gt1 and spmd.maybe_get_axis_local_type(p, "tp") is spmd.R:
                 g = spmd.redistribute(g, "tp", src=spmd.P, dst=spmd.I)
-            if dp_gt1:
-                # 见 _dp_bare_note: 这两条传输用裸 dist 而不是 spmd.redistribute
-                shard = torch.empty(view.shape, dtype=g.dtype, device=g.device)
-                dist.reduce_scatter_tensor(shard, g, group=self.dp_pg)
-                view.grad = spmd.assert_type(shard, {"dp": spmd.S(0)})
-            else:
-                # size-1 轴上 reduce_scatter 是恒等映射, 本地直通, 不发集合
-                # 通信 (spmd_types 自己的 _AllReduce 对 world_size==1 也是
-                # 这么短路的).
-                view.grad = g
+            # reduce-scatter 走 spmd (异步). 交叉 A/B 对照证明 rs 清白:
+            # 同负载同条件下 spmd rs + dist ag 6/6 PASS, 而 spmd rs +
+            # spmd ag 13/13 FAIL —— 毒性点唯一在第三步 all-gather.
+            view.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.S(0))
             p.grad = None  # 避免下一步 backward 累加
         # 2) 原生 AdamW 只更新各 rank 的参数切片 (原地写穿到参数存储)
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
-        # 3) all-gather 更新后的参数切片, 回填成完整复制副本
-        #    dp==1 时 view 覆盖整个参数, opt.step() 已原地写穿, 无需回填.
-        if dp_gt1:
-            with torch.no_grad():
-                for p, view in self.shards:
-                    full = torch.empty(
-                        view.shape[0] * self.dp_size, *view.shape[1:],
-                        dtype=view.dtype, device=view.device,
-                    )
-                    dist.all_gather_into_tensor(full, view, group=self.dp_pg)
-                    p.data.copy_(spmd.assert_type(full, {"dp": spmd.R}))
+        # 3) all-gather 更新后的参数切片, 回填成完整复制副本.
+        #    唯一保留裸 dist 的一步: 交叉 A/B 对照判定它是唯一毒性点
+        #    (spmd/异步 ag: dp1xtp4+负载 13/13 FAIL; dist 同步 ag: 6/6 PASS,
+        #    两臂 rs 均为 spmd, 交替运行共享机器状态). 见 _dp_bare_note.
+        with torch.no_grad():
+            for p, view in self.shards:
+                full = torch.empty(
+                    view.shape[0] * self.dp_size, *view.shape[1:],
+                    dtype=view.dtype, device=view.device,
+                )
+                dist.all_gather_into_tensor(full, view, group=self.dp_pg)
+                p.data.copy_(spmd.assert_type(full, {"dp": spmd.R}))
 
 
 class DDPAdamW:

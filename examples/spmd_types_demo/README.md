@@ -192,15 +192,20 @@ reduce_scatter/all_gather**(Zero-1 逐参数优化器通信的形态)存在偶�
 - `CUDA_LAUNCH_BLOCKING=1` 必过; 有毒签名收窄为"微小高频 rs/ag", 不是
   rs/ag 算子族全体(大张量低频的 SP ag/rs 未观察到问题)。
 
+**毒性点的双向夹逼**(交叉 A/B, 两臂 rs 均走 spmd、交替运行共享机器状态,
+dp1xtp4 + 负载): 仅把第三步 all-gather 换成同步裸 dist, 结果从 **13/13
+FAIL 翻转为 6/6 PASS**; 反向(短路 rs、保留 ag)仍失败 —— **毒性点必要且
+充分地落在 all-gather 上**, rs 清白.
+
 **本 demo 的对策**:
-- 默认 `--opt zero1`: 优化器的梯度 reduce-scatter / 参数 all-gather
-  (`train.py`)与逐步 loss 汇总的 all_reduce(`spmd_demo.py`)改走裸
-  `torch.distributed` 同步语义, 类型标注保留在边界, 数学等价、逐位一致;
-- `--opt ddp`: 保留 spmd_types 全接管 + 异步的安全形态(通信只剩
-  all_reduce), 代价是优化器状态不分片;
-- 待上游修复后可换回全 spmd 异步; 值得向 pytorch 报 issue(指向
-  `c10d/ProcessGroupNCCL` 异步 rs/ag 路径; 复现材料: 单进程单卡 +
-  size-1 组 rs/ag + GPU 争用, 判据为 run-to-run 分叉)。
+- 默认 `--opt zero1`: 梯度 reduce-scatter 与 loss 汇总 all_reduce 均由
+  spmd 发起(异步, 清白/安全); **仅参数回填的 all-gather** 走裸
+  `torch.distributed` 同步语义(类型标注保留在边界 `{dp: R}`), 数学等价、
+  逐位一致;
+- `--opt ddp`: 通信只剩 all_reduce 的全 spmd 异步形态, 重火力 88/88;
+- 待上游修复后可把 ag 换回 `spmd.redistribute`; 值得向 pytorch 报 issue
+  (指向 `c10d/ProcessGroupNCCL` 异步 all_gather 路径; 复现材料: 单进程
+  单卡 + size-1 组 ag + GPU 争用, 判据为 run-to-run 分叉)。
 
 
 ## 验证结论
