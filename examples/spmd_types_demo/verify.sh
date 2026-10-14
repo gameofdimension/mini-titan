@@ -82,6 +82,7 @@ for i in $(seq "$N_HOT"); do
   run "dp2xtp2"          4 --dp 2 --tp 2 --expect-losses "$GT" || FAILED=1
   run "dp1xtp4"          4 --dp 1 --tp 4 --expect-losses "$GT" || FAILED=1
   run "dp2xtp2_sp"       4 --dp 2 --tp 2 --sp --expect-losses "$GT" || FAILED=1
+  run "dp2xtp2_ddp"      4 --dp 2 --tp 2 --opt ddp --expect-losses "$GT" || FAILED=1
 done
 # stable: 未观察到失败, 但覆盖不同代码路径的组合
 for i in $(seq "$N_STA"); do
@@ -89,6 +90,7 @@ for i in $(seq "$N_STA"); do
   run "dp1xtp2_sp"       2 --dp 1 --tp 2 --sp --expect-losses "$GT" || FAILED=1
   run "dp1xtp4_sp"       4 --dp 1 --tp 4 --sp --expect-losses "$GT" || FAILED=1
   run "dp2xtp2_nock"     4 --dp 2 --tp 2 --typecheck off --expect-losses "$GT" || FAILED=1
+  run "dp2xtp2_ddp_sp"   4 --dp 2 --tp 2 --opt ddp --sp --expect-losses "$GT" || FAILED=1
 done
 
 echo

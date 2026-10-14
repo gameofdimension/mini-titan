@@ -35,12 +35,18 @@ import spmd_types as spmd
 from config import Config
 from data import build_full_state, synth_batch
 from model import build_tp_model
-from train import Zero1AdamW, fmt_type, maybe_typecheck
+from train import DDPAdamW, Zero1AdamW, fmt_type, maybe_typecheck
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--typecheck", choices=["local", "off"], default="local")
+    parser.add_argument(
+        "--opt", choices=["zero1", "ddp"], default="zero1",
+        help="优化器通信形态: zero1 = 梯度 rs + 参数 ag (传输走裸 dist, 见 "
+             "train.py); ddp = 梯度 all_reduce, spmd 全接管异步 (对上游 "
+             "rs/ag 异步 bug 免疫, 代价是优化器状态不分片)",
+    )
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--dp", type=int, default=2)
     parser.add_argument("--tp", type=int, default=2)
@@ -89,7 +95,7 @@ def main():
 
     if rank == 0:
         print(f"[demo] mesh: dp={dp_size} x tp={tp_size}, typecheck={args.typecheck}, "
-              f"sp={args.sp}")
+              f"sp={args.sp}, opt={args.opt}")
         print(f"[demo] 模型: dim={cfg.dim} layers={cfg.n_layers} heads={cfg.n_heads} "
               f"vocab={cfg.vocab_size} | 全局 batch={cfg.global_batch} seq={cfg.seq_len}")
 
@@ -98,7 +104,10 @@ def main():
         # 相同种子 -> 每个 rank 都有完全一致的初始权重
         state = build_full_state(cfg, device)
         model = build_tp_model(cfg, state, mesh, args.sp)
-        optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
+        if args.opt == "ddp":
+            optimizer = DDPAdamW(model, mesh, lr=cfg.lr)
+        else:
+            optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
 
         b_local = cfg.global_batch // dp_size
         dp_rank = mesh["dp"].get_local_rank()

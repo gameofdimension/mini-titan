@@ -20,6 +20,9 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py \
 # 序列并行 (需 tp > 1): 残差流沿 token 维切在 tp
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --sp
 
+# DDP 形态优化器 (梯度 all_reduce, spmd 全接管异步; 对上游 rs/ag bug 免疫)
+torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --opt ddp
+
 # 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 
 # 3. 系统化验证 (见下"回归验证"): GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
@@ -39,7 +42,7 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 | `data.py` | 确定性初始化(全 rank 一致的全局权重) + 每步合成的 token 数据(种子含 step) |
 | `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、词表并行 embedding、Zero-1 友好的类型标注 |
 | `loss.py` | 词表并行交叉熵 (loss parallelism), 镜像 torchtitan 的 `_LossParallelCrossEntropy` |
-| `train.py` | Zero-1 AdamW 优化器(参数复制 + 分片优化器状态)、typecheck 上下文、类型打印 |
+| `train.py` | Zero-1 AdamW(`--opt zero1`, 传输走裸 dist)与 DDPAdamW(`--opt ddp`, spmd 全接管异步)、typecheck 上下文、类型打印 |
 
 ## 覆盖的 spmd_types 概念
 
@@ -171,40 +174,34 @@ dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, �
 
 需要正式版 torch(入口处有版本断言, nightly 会直接报错)。
 
-**已定位的上游 bug(正式版 torch 2.14.1 + NCCL 2.30.7)**: functional
-collectives 中, **分属不同进程组**的 `all_gather` 与 `all_reduce` 在同时
-在飞时, 前者会偶发污染后者的输出——被污染的 all_reduce 结果里留有一段
-512B~1KB 的连续陈旧内存, 下游 loss 偏差 1e-5~1e-4, 且随运行变化(PASS 的
-运行彼此逐位一致 → 竞态而非逻辑错误)。与 world 大小无关; 同一进程组内的
-ag/ar 共享一条 NCCL 流、内核串行, 未观察到问题——**跨组同时在飞是必要
-条件**。按算子族替换为裸 `dist.*` 的 A/B 证据(dp2xtp2, 各 4~6 次):
+**已定位的上游 bug(正式版 torch 2.14.1 + NCCL 2.30.7)**: 集合通信的
+**异步执行路径**(独立 NCCL 流 + 事件依赖)对 **微小高频的
+reduce_scatter/all_gather**(Zero-1 逐参数优化器通信的形态)存在偶发内存
+污染——通信结果里被写入一段 512B~1KB 的连续陈旧内存, 表现为 run-to-run
+不一致(同种子同代码, 多次运行 loss 轨迹分叉; 机器越忙命中率越高, 实测
+单卡加重负载可达 ~100%/次, 重负载 4 卡 Zero-1 约 2/12)。判定性证据:
 
-| 替换对象(其余保持 funcol) | 结果 |
-|---|---|
-| `all_gather` -> 裸 dist | 6/6 PASS |
-| `reduce_scatter` -> 裸 dist(ag 仍 funcol) | 3/6 FAIL |
-| `all_reduce` -> 裸 dist(ag 仍 funcol) | 4/4 PASS(无可污染对象) |
-| 全部 -> 裸 dist | 8/8 PASS |
-| 仅加 `CUDA_LAUNCH_BLOCKING=1` | 3/3 PASS |
+- 同步裸 dist(`async_op=False`, 内核排当前流): 干净;
+- 异步裸 dist(`async_op=True` + `work.wait()`): 同样污染 → 锅在 PGNCCL
+  异步执行路径, 不在 funcol 的封装层(WorkRegistry/AsyncCollectiveTensor);
+- 把 demo 里 spmd_types 的通信代码全部移除后依旧污染 → 与 spmd_types
+  无关;
+- **all_reduce 的异步路径安全**: `--opt ddp`(梯度 all_reduce, spmd 全接管
+  异步)在重火力负载下 88/88 全过, 含 `--sp`(tp 组大张量 ag/rs 亦安全);
+  同条件 Zero-1(spmd 的 rs/ag)2/12 失败;
+- `CUDA_LAUNCH_BLOCKING=1` 必过; 有毒签名收窄为"微小高频 rs/ag", 不是
+  rs/ag 算子族全体(大张量低频的 SP ag/rs 未观察到问题)。
 
-`TORCH_NCCL_BLOCKING_WAIT=1`、通信前 `torch.cuda.synchronize()` 均不修复
-→ 不是消费侧同步问题, 是 funcol/PGNCCL 异步机制内部的缺陷(具体 C++ 断点
-未逐行定位; NCCL 单 rank 路径有静默丢元素前科
-[pytorch#168092](https://github.com/pytorch/pytorch/issues/168092),
-但本问题不限于 1-rank 组)。
+**本 demo 的对策**:
+- 默认 `--opt zero1`: 优化器的梯度 reduce-scatter / 参数 all-gather
+  (`train.py`)与逐步 loss 汇总的 all_reduce(`spmd_demo.py`)改走裸
+  `torch.distributed` 同步语义, 类型标注保留在边界, 数学等价、逐位一致;
+- `--opt ddp`: 保留 spmd_types 全接管 + 异步的安全形态(通信只剩
+  all_reduce), 代价是优化器状态不分片;
+- 待上游修复后可换回全 spmd 异步; 值得向 pytorch 报 issue(指向
+  `c10d/ProcessGroupNCCL` 异步 rs/ag 路径; 复现材料: 单进程单卡 +
+  size-1 组 rs/ag + GPU 争用, 判据为 run-to-run 分叉)。
 
-各配置的实测命中率(修复前): dp1xtp4 ~50%(优化器在 size-1 dp 轴上多发
-~106 个/步 no-op ag, 与 tp 组 all_reduce 交错); dp2xtp2 ~25%(优化器
-dp 组 ag x 模型 tp 组 ar); dp4xtp1 与 `--sp` 未观察到(只有同组 ag/ar)。
-
-**本 demo 的对策**: (1) size-1 轴的 no-op 通信本地直通(与 spmd_types
-自身 `_AllReduce` 的 world_size==1 短路同理); (2) 优化器的梯度
-reduce-scatter / 参数 all-gather 两条传输(`train.py`)与 (3) 逐步 loss
-汇总的 all_reduce(`spmd_demo.py` 的 avg_loss, dp 组仅存的 funcol 调用)
-改用裸 `torch.distributed` —— 经此 demo 里任意两组 funcol 通信都只在
-单一进程组内(tp 组), 不再有跨组在飞。类型标注仍在输入边界(`{dp:P}`),
-数学等价、逐位一致, 待上游修复后可换回 `spmd.redistribute`。值得向
-pytorch 报 issue(可附本 demo 与上述 A/B 表作为 reproducer)。
 
 ## 验证结论
 
@@ -236,7 +233,10 @@ ground truth 偏差均为 1.78e-15(float64 重结合噪声), 且同配置所有�
 | dp2xtp2 / dp2xtp2+sp (hot, x20) | 20/20 + 20/20 | ~25%/次 (size-1 短路后仍 ~12%) |
 | dp1xtp4 (hot, x20) | 20/20 | ~50%/次 (优化器 world-1 ag 时代) |
 | dp4xtp1 / dp1xtp2+sp / dp1xtp4+sp / dp2xtp2 typecheck off (x8) | 8/8 x4 | 未观察到 |
+| `--opt ddp`(spmd 全接管异步, 重火力负载) | 88/88 | 0(对照组: 同条件 Zero-1 2/12) |
 
+其中 ddp 88/88 的构成: dp1xtp4 8 + dp2xtp2 24 + dp4xtp1 16 + 含 `--sp`
+的三个拓扑 40。数学与 zero1 逐位一致(GT 共用一份)。
 (verify.sh 对共享机器的偶发端口占用自动换端口重试, 不计入结果。)
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛

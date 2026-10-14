@@ -119,6 +119,52 @@ class Zero1AdamW:
                     p.data.copy_(spmd.assert_type(full, {"dp": spmd.R}))
 
 
+class DDPAdamW:
+    """DDP 形态优化器: 梯度 all_reduce (P -> R) 到完整梯度, 整参数 AdamW.
+
+    与 Zero1AdamW 的唯一差别是通信形态: 只有 all_reduce, 没有
+    reduce-scatter / all-gather. 全部通信由 spmd_types 接管且保持异步.
+
+    为什么保留这个形态 (2026-10 排查结论, 详见 README 环境说明):
+    torch 2.14.1 / NCCL 2.30.7 的异步集合通信对"微小高频的 rs/ag"
+    (Zero-1 逐参数形态) 存在偶发内存污染, 而 all_reduce 的异步路径
+    经重火力负载 88/88 验证安全 (含 --sp). 在上游修复前, 需要保持
+    spmd 全接管 + 异步时, 用本类替代 Zero1AdamW; 代价是优化器状态
+    不分片, 显存回到 DDP 水平.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        lr: float,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+    ):
+        self.mesh = mesh
+        self.params = list(model.parameters())
+        self.opt = torch.optim.AdamW(
+            self.params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay
+        )
+
+    def step(self) -> None:
+        tp_group = self.mesh.get_group("tp")
+        tp_gt1 = dist.get_world_size(tp_group) > 1
+        for p in self.params:
+            g = p.grad.contiguous()
+            spmd.assert_type(g, {"dp": spmd.P})
+            # 序列并行: 复制参数({tp: R}, 如 norm 权重)作用在序列分片上,
+            # 梯度是 tp 部分和, 先跨 tp 归约 (与 Zero1AdamW 同)
+            if tp_gt1 and spmd.maybe_get_axis_local_type(p, "tp") is spmd.R:
+                g = spmd.redistribute(g, "tp", src=spmd.P, dst=spmd.I)
+            # DDP: 梯度 all_reduce 到 R, 每 rank 拿到完整归约梯度
+            p.grad = spmd.redistribute(g, "dp", src=spmd.P, dst=spmd.R)
+        self.opt.step()
+        self.opt.zero_grad(set_to_none=True)
+
+
 @contextlib.contextmanager
 def maybe_typecheck(mode: str):
     """按命令行参数启用运行期类型检查.
