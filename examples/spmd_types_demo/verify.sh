@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # examples/spmd_types_demo/verify.sh — demo 的系统化验证入口.
 #
-# 不要靠肉眼偶尔跑一两次: 偶发失败(上游 funcol bug, 见 README 环境说明)
-# 的检出需要统计功效. 本脚本固定三件事:
+# 不要靠肉眼偶尔跑一两次: 偶发失败(上游异步 all_gather 污染, 见 README
+# 环境说明)的检出需要统计功效. 本脚本固定三件事:
 #   1. GT 自检: 重新生成单卡 ground truth, 并重放一次对比(抓单卡不确定性);
 #   2. 拓扑矩阵 soak: 历史出过偶发失败的配置(hot)多轮重跑, 其余(stable)抽查;
 #      次数按零失败 soak 的漏检率定: --quick hot=8/stable=3 (对 25% 失败率
@@ -10,8 +10,8 @@
 #   3. run-to-run 一致性: 同配置所有 PASS 运行的逐步 loss 必须逐位相同.
 #
 # 用法 (需 4 张空闲 GPU, 默认 2,3,4,5, 用 GPUS=... 覆盖):
-#   ./verify.sh --quick   # ~20 分钟
-#   ./verify.sh --full    # ~55 分钟
+#   ./verify.sh --quick   # ~25 分钟 (hot=8/stable=3, 共 ~40 次)
+#   ./verify.sh --full    # ~70 分钟 (hot=20/stable=8, 共 ~120 次)
 #   TORCHRUN=/path/to/torchrun ./verify.sh --quick   # 指定解释器
 set -u
 

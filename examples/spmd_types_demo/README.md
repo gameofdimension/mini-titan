@@ -26,11 +26,11 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --opt ddp
 # 第三步参数回填走 spmd 异步 (复现上游 all_gather bug; 修复后可作验证开关)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --backfill spmd
 
-# 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
-
 # 3. 系统化验证 (见下"回归验证"): GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
-examples/spmd_types_demo/verify.sh --quick   # ~20 分钟
-examples/spmd_types_demo/verify.sh --full    # ~55 分钟
+examples/spmd_types_demo/verify.sh --quick   # ~25 分钟
+examples/spmd_types_demo/verify.sh --full    # ~70 分钟
+
+# 4. 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 4 --tp 1  # 纯 Zero-1
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4  # 纯 TP
@@ -45,7 +45,8 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 | `data.py` | 确定性初始化(全 rank 一致的全局权重) + 每步合成的 token 数据(种子含 step) |
 | `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、词表并行 embedding、Zero-1 友好的类型标注 |
 | `loss.py` | 词表并行交叉熵 (loss parallelism), 镜像 torchtitan 的 `_LossParallelCrossEntropy` |
-| `train.py` | Zero-1 AdamW(`--opt zero1`, 传输走裸 dist)与 DDPAdamW(`--opt ddp`, spmd 全接管异步)、typecheck 上下文、类型打印 |
+| `train.py` | Zero-1 AdamW(`--opt zero1`: rs 与 loss 汇总走 spmd, 参数回填 ag 默认裸 dist、`--backfill spmd` 可切)与 DDPAdamW(`--opt ddp`, spmd 全接管异步)、typecheck 上下文、类型打印 |
+| `verify.sh` | 回归验证入口: GT 自检 + 拓扑矩阵 soak + run-to-run 一致性, 任一失败退出码非零 |
 
 ## 覆盖的 spmd_types 概念
 
@@ -70,7 +71,7 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 | `convert(I, R)` | forward no-op, backward all_reduce | TP 区入口 (Megatron 梯度 all-reduce) |
 | `convert(I, P)` | 无通信重解释 | 行并行 bias 在 reduce 前恰好加一次 |
 | `redistribute(P, S(0))` | reduce_scatter | Zero-1 梯度分片 |
-| `redistribute(S(0), R)` | all_gather | Zero-1 参数回填 |
+| `redistribute(S(0), R)` | all_gather | Zero-1 参数回填(`--backfill spmd` 时; 默认走裸 dist, 见环境说明) |
 | `shard(R, S(dim))` | 无通信本地切片 | TP 权重/词表切分 |
 
 ### 词表并行 + loss 并行 (embedding / lm_head / 交叉熵)
@@ -129,10 +130,14 @@ torch.optim.AdamW 原生更新切片视图      原地写穿参数存储, m/v �
 原生 `torch.optim.AdamW`, 再把 reduce-scatter 后的梯度赋给视图的 `.grad`——
 不需要分片参数(FSDP 式重构), 也不需要自写优化器数学。
 
+三段中 rs 与 loss 汇总 ar 由 spmd 发起(异步); 第三步 ag 默认走裸 dist
+同步、可用 `--backfill spmd` 切回——这是上游异步 all_gather 污染 bug 的
+唯一残留点, 详见"环境说明"。
+
 另一种等价做法是梯度先 all-reduce (`P -> R`) 再本地 chunk 出自己那份: 数值
 相同, 但 all-reduce 通信量约为 reduce-scatter 的两倍, 且每 rank 物化完整梯度。
-注: 切片视图共享参数 dtype(本 demo 全 fp32); 生产级混合精度 Zero-1(DeepSpeed)
-会把 fp32 master 权重放进分片状态。
+注: 切片视图共享参数 dtype(本 demo 全 fp64, 见"坑"第 3 条); 生产级混合精度
+Zero-1(DeepSpeed) 会把 fp32 master 权重放进分片状态。
 
 ### 4. 其他 API
 
@@ -224,8 +229,8 @@ FAIL 翻转为 6/6 PASS**; 反向(短路 rs、保留 ag)仍失败 —— **毒�
 1. **GT 自检**: 每次重新生成单卡 ground truth, 并重放一次对比(抓单卡
    自身的不确定性);
 2. **拓扑矩阵 soak**: 历史出过偶发失败的配置(hot: dp2xtp2 / dp1xtp4 /
-   dp2xtp2+sp)多轮重跑, 稳定配置(stable: dp4xtp1 / 各 --sp / typecheck
-   off)抽查; 次数按零失败 soak 的漏检率定 —— `--quick` hot=8/stable=3
+   dp2xtp2+sp / dp2xtp2+ddp)多轮重跑, 稳定配置(stable: dp4xtp1 / 各
+   --sp / typecheck off / dp2xtp2+ddp+sp)抽查; 次数按零失败 soak 的漏检率定 —— `--quick` hot=8/stable=3
    (对 25% 失败率漏检 ~10%), `--full` hot=20/stable=8 (对 10% 失败率
    漏检 ~12%);
 3. **run-to-run 一致性**: 同配置所有 PASS 运行的逐步 loss 必须逐位相同,
@@ -248,6 +253,9 @@ ground truth 偏差均为 1.78e-15(float64 重结合噪声), 且同配置所有�
 
 其中 ddp 88/88 的构成: dp1xtp4 8 + dp2xtp2 24 + dp4xtp1 16 + 含 `--sp`
 的三个拓扑 40。数学与 zero1 逐位一致(GT 共用一份)。
+后续两轮变更的增量验证: rs/汇总 ar 改回 spmd 后(仅 ag 走 dist),
+dp1xtp4+重火力 6/6、其余拓扑回归 8/8; `--backfill spmd` 开关下
+dp1xtp4+负载 3/3 FAIL(复现器生效)、默认 backfill 2/2 PASS。
 (verify.sh 对共享机器的偶发端口占用自动换端口重试, 不计入结果。)
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛

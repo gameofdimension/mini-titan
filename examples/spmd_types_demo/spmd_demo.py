@@ -15,6 +15,10 @@ ground truth: demo 自身以 --dp 1 --tp 1 运行即是单机版(全部通信退
     # 4 卡 dp2 x tp2, 与单卡 ground truth 逐步对比 (默认 local 类型检查)
     torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py \
         --expect-losses /tmp/gt.json
+    # 序列并行 / DDP 形态优化器 / Zero-1 回填 ag 开关 (详见 README)
+    ... --sp | --opt ddp | --backfill spmd
+    # 回归验证: GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
+    examples/spmd_types_demo/verify.sh --quick
 """
 
 from __future__ import annotations
