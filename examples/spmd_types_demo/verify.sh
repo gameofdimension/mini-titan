@@ -9,7 +9,7 @@
 #      漏检 ~10%), --full hot=20/stable=8 (对 10% 失败率漏检 ~12%);
 #   3. run-to-run 一致性: 同配置所有 PASS 运行的逐步 loss 必须逐位相同.
 #
-# 用法 (需 4 张空闲 GPU, 默认 2,3,4,5, 用 GPUS=... 覆盖):
+# 用法 (需 4 张可见的空闲 GPU; 共享机器上建议 GPUS=... 指定空闲卡):
 #   ./verify.sh --quick   # ~25 分钟 (hot=8/stable=3, 共 ~40 次)
 #   ./verify.sh --full    # ~70 分钟 (hot=20/stable=8, 共 ~120 次)
 #   TORCHRUN=/path/to/torchrun ./verify.sh --quick   # 指定解释器
@@ -21,7 +21,6 @@ case "${1:-}" in
   --full) MODE=full ;;
   *) echo "用法: $0 --quick|--full" >&2; exit 2 ;;
 esac
-GPUS="${GPUS:-2,3,4,5}"
 TORCHRUN="${TORCHRUN:-torchrun}"
 DEMO="$(cd "$(dirname "$0")" && pwd)/spmd_demo.py"
 STEPS=6
@@ -30,7 +29,11 @@ WORK="$(mktemp -d -t verify_XXXXXX)"; mkdir -p "$WORK/logs"
 PORT=$((20000 + RANDOM % 30000))  # 每次调用重新随机, 避免与前次 TIME_WAIT 撞车
 if [ "$MODE" = quick ]; then N_HOT=8; N_STA=3; else N_HOT=20; N_STA=8; fi
 
-export CUDA_VISIBLE_DEVICES="$GPUS"
+# GPUS 未设置时不改动 CUDA_VISIBLE_DEVICES (尊重调用者可见的卡);
+# 否则限定到指定卡, 如 GPUS=2,3,4,5
+if [ -n "${GPUS:-}" ]; then
+  export CUDA_VISIBLE_DEVICES="$GPUS"
+fi
 
 # run <tag> <nprocs> <args...>: 跑一次, 记 verify 结果与逐步 loss.
 # SAVE=1 时是 --save-losses 运行(无 PASS/FAIL), 以"已保存"为成功标志.
@@ -67,7 +70,7 @@ run() {
   [ "${verdict:-}" = PASS ]
 }
 
-echo "[verify] mode=$MODE hot=$N_HOT stable=$N_STA GPUs=$GPUS GT=$GT"
+echo "[verify] mode=$MODE hot=$N_HOT stable=$N_STA GPUs=${GPUS:-inherit} GT=$GT"
 echo "[verify] 1/3 生成单卡 ground truth (dp1xtp1)"
 SAVE=1
 run gt_gen 1 --dp 1 --tp 1 --save-losses "$GT" || exit 1

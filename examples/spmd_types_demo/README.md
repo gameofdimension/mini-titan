@@ -29,6 +29,7 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --backfill spm
 # 3. 系统化验证 (见下"回归验证"): GT 自检 + 拓扑矩阵 soak + run-to-run 一致性
 examples/spmd_types_demo/verify.sh --quick   # ~25 分钟
 examples/spmd_types_demo/verify.sh --full    # ~70 分钟
+# 共享机器上指定空闲卡: GPUS=2,3,4,5 verify.sh --quick (不设则继承当前可见卡)
 
 # 4. 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off
