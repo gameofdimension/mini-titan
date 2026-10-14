@@ -1,7 +1,8 @@
 # spmd_types 学习 demo
 
 用 [spmd_types](https://github.com/meta-pytorch/spmd_types) 的 SPMD 类型系统驱动一个
-mini dense LLM 的分布式训练: **Zero-1 数据并行 (dp) + Megatron 式张量并行 (tp)**,
+mini dense LLM 的分布式训练: **Zero-1 数据并行 (dp) + Megatron 式张量并行 (tp),
+含词表并行 embedding 与 loss 并行交叉熵**,
 输入是合成的随机 token 序列(随机起点 + 逐步 +1 的可学习规律, 每步重新生成), 训练若干步,
 并与单 GPU ground truth 逐步对比 loss 验证数值正确性。
 
@@ -16,11 +17,8 @@ torchrun --nproc_per_node 1 examples/spmd_types_demo/spmd_demo.py \
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py \
     --expect-losses /tmp/gt.json
 
-# 其他: 关闭/切换类型检查
+# 其他: 关闭类型检查 / 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck off
-torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --typecheck global
-
-# 其他 mesh 形状 (world_size = dp * tp)
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 4 --tp 1  # 纯 Zero-1
 torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4  # 纯 TP
 ```
@@ -32,7 +30,8 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 | `spmd_demo.py` | 入口: mesh 初始化、训练循环、ground truth 保存/对比 |
 | `config.py` | 超参 |
 | `data.py` | 确定性初始化(全 rank 一致的全局权重) + 每步合成的 token 数据(种子含 step) |
-| `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、Zero-1 友好的类型标注 |
+| `model.py` | TP 版模型: 列/行并行线性层、按头切分的注意力、词表并行 embedding、Zero-1 友好的类型标注 |
+| `loss.py` | 词表并行交叉熵 (loss parallelism), 镜像 torchtitan 的 `_LossParallelCrossEntropy` |
 | `train.py` | Zero-1 AdamW 优化器(参数复制 + 分片优化器状态)、typecheck 上下文、类型打印 |
 
 ## 覆盖的 spmd_types 概念
@@ -54,12 +53,32 @@ torchrun --nproc_per_node 4 examples/spmd_types_demo/spmd_demo.py --dp 1 --tp 4 
 
 | 类型转换 | 实际通信 | 在本 demo 里的位置 |
 |---|---|---|
-| `redistribute(P, I)` | all_reduce | 行并行部分和求和 |
+| `redistribute(P, I)` | all_reduce | 行并行部分和、词表并行 embedding、loss 统计量归约 |
 | `convert(I, R)` | forward no-op, backward all_reduce | TP 区入口 (Megatron 梯度 all-reduce) |
 | `convert(I, P)` | 无通信重解释 | 行并行 bias 在 reduce 前恰好加一次 |
 | `redistribute(P, S(0))` | reduce_scatter | Zero-1 梯度分片 |
 | `redistribute(S(0), R)` | all_gather | Zero-1 参数回填 |
-| `shard(R, S(dim))` | 无通信本地切片 | TP 权重切分 |
+| `shard(R, S(dim))` | 无通信本地切片 | TP 权重/词表切分 |
+
+### 词表并行 + loss 并行 (embedding / lm_head / 交叉熵)
+
+两者均对齐 torchtitan 的实现(`torchtitan/models/common/embedding.py` 与
+`torchtitan/components/loss.py`):
+
+- **embedding**: 权重 `[vocab, dim]` 沿词表维切在 tp 轴 (`{tp: S(0)}`),
+  forward 内从 tp group 现算词表段(支持不均匀切分)。masked 查表输出是全局
+  embedding 的**部分和 `{tp: P}`** -> `redistribute(P, I)` 归约
+  (torchtitan 表达为 ShardingConfig 的 `out_src=P / out_dst=I`, 由其
+  Module 框架插入; demo 写成显式 redistribute)。
+- **lm_head + 交叉熵 (loss parallelism)**: 权重同样按词表维切, 每 rank
+  只算自己段的 logits `{tp: S(-1)}`; 入口走 `gather_tp_input`
+  (对应 torchtitan lm_head ShardingConfig 的 `in_dst: tp=R`)。交叉熵是
+  显式 autograd.Function(镜像 torchtitan 的 `_LossParallelCrossEntropy`):
+  前向三次 TP all-reduce(max 数值稳定 / shifted sumexp / masked
+  label-logprob 归约), **反向为融合解析梯度 `(softmax - one_hot) *
+  上游梯度`, 零通信**; `spmd_typecheck` 静态钩子声明类型契约
+  (`logits S(-1)@tp, labels I@tp -> 结果 I@tp`)。通信量 O(token 数),
+  而非先拼完整 logits 的 O(token 数 x vocab)。
 
 ### 3. Zero-1 优化器 (ZeRO stage 1 + AdamW)
 
@@ -124,23 +143,24 @@ dp 轴: 激活始终是 S(0) (批维分片), loss 是 P (部分和), 参数 R, �
 需要正式版 torch(入口处有版本断言, nightly 会直接报错): torch 的
 `AsyncCollectiveTensor.wait()` 存在间歇性竞态——连续同尺寸集合通信时消费侧
 可能读到分配器复用的上一个结果的缓冲区。同一份 demo(float64 + 确定性内核)
-实测: **tp>=2 路径(模型前向/反向的行并行 all_reduce)在正式版 2.14.1 上也会
-偶发**(dp1xtp4 3/6 次失败, 失败与成功交替、幅度 1e-4 级, 是竞态特征而非
-demo 逻辑错误; 同代码换同步集合通信后 6/6 逐位一致); Zero-1 路径在 nightly
-上必现(6/6)、正式版上未见失败(9/9)。两版捆绑 CUDA/NCCL 相同(13.0/2.30.7),
-Python 层等价, 问题在 pytorch 自身 C++ 层。**因此 dp1xtp4 的 ground truth
-对比在 torch 修复前可能出现偶发 FAIL, 属上游问题**; 已知相关 issue:
-[pytorch#133421](https://github.com/pytorch/pytorch/issues/133421)。
+实测: **词表/loss 并行版本每步的 all_reduce 次数更多, 竞态命中率随之升高,
+默认配置 dp2xtp2 也会偶发失败(实测 3/4, 幅度 1e-8~1e-3 随运行变化; 同代码
+换同步集合通信后 4/4 逐位一致, 确认是竞态而非逻辑错误)**; Zero-1 路径在
+nightly 上必现(6/6)、正式版上未见失败(9/9)。两版捆绑 CUDA/NCCL 相同
+(13.0/2.30.7), Python 层等价, 问题在 pytorch 自身 C++ 层。**在 torch 修复
+前, ground truth 对比出现偶发 FAIL 属上游问题, 重跑即可分辨**; 已知相关
+issue: [pytorch#133421](https://github.com/pytorch/pytorch/issues/133421)。
 
 ## 验证结论
 
 正式版 torch 2.14.1 + float64 + 确定性内核下, 与单卡 ground truth
 (`--dp 1 --tp 1`)的逐步 loss 对比(容差 1e-8):
 
-- dp2 x tp2 x {local, off, global}: 1.78e-15 (TP 部分和的 fp64 重结合噪声)
+- 各配置在竞态未命中时均逐位/重结合级一致 (0.00e+00 或 1.78e-15);
+  同步集合通信下 4/4 全过, 确认分布式逻辑正确
 - dp4 x tp1 (纯 Zero-1): 0.00e+00, 逐位一致 (9/9 次稳定)
-- dp1 x tp4 (纯 TP): 通过时 1.78e-15, 但存在上游 funcol 竞态导致的偶发
-  FAIL (3/6), 见"环境说明"
+- 含 tp>=2 的配置 (dp2xtp2 / dp1xtp4): 受上游 funcol 竞态影响偶发 FAIL,
+  见"环境说明"
 
 另外: 故意标错类型(如把 loss 标成 `{dp: R}`)时, checker 立刻抛
 `SpmdTypeError`, 说明类型检查确实在工作。

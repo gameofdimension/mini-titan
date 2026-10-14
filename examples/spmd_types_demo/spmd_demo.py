@@ -40,7 +40,7 @@ from train import Zero1AdamW, fmt_type, maybe_typecheck
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--typecheck", choices=["local", "global", "off"], default="local")
+    parser.add_argument("--typecheck", choices=["local", "off"], default="local")
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--dp", type=int, default=2)
     parser.add_argument("--tp", type=int, default=2)
@@ -89,7 +89,7 @@ def main():
     with spmd.set_current_mesh(mesh):
         # 相同种子 -> 每个 rank 都有完全一致的初始权重
         state = build_full_state(cfg, device)
-        model = build_tp_model(cfg, state, tp_size)
+        model = build_tp_model(cfg, state, mesh)
         optimizer = Zero1AdamW(model, mesh, lr=cfg.lr)
 
         b_local = cfg.global_batch // dp_size

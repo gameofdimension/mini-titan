@@ -6,17 +6,21 @@
 类型总览 (tp 轴, 无序列并行):
     激活进入 TP 区   I  --convert--> R --col线性--> S(-1) --row线性--> P --all_reduce--> I
     (每个 block 结束回到 I, 循环往复; dp 轴上激活始终是 S(0) 批维分片)
+    embedding/lm_head 词表维切在 tp (S(0)): masked 查表/选择产生部分和 P,
+    与 loss 统计量一起经 P -> I 归约 (词表并行 + loss 并行)
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
 import spmd_types as spmd
 
 from config import Config
+from loss import cross_entropy_loss
 
 
 def gather_tp_input(x: torch.Tensor) -> torch.Tensor:
@@ -166,40 +170,94 @@ class Block(nn.Module):
         return spmd.assert_type(x, {"dp": spmd.S(0), "tp": spmd.I})
 
 
-class MiniLM(nn.Module):
-    """embedding / lm_head 保持复制(简化), TP 只作用于 attn + mlp."""
+class VocabParallelEmbedding(nn.Module):
+    """词表并行 embedding, 对齐 torchtitan models/common/embedding.py.
 
-    def __init__(self, cfg: Config, embed_w, blocks, final_norm, head_w):
+    权重 [vocab, dim] 沿第 0 维(词表维)切在 tp 轴; forward 内从 tp group
+    现算本 rank 的词表段(支持不均匀切分, 上界取本地权重行数)。输入 token
+    id 在各 rank 完整 {tp: I}; masked 查表后输出是全局 embedding 的部分和
+    {tp: P} -> all_reduce -> {tp: I}. 权重显存 /tp.
+    (torchtitan 把 P->I 表达为 ShardingConfig 的 out_src=P / out_dst=I,
+    由其 Module 框架在模块边界插入; demo 无该框架, 写成显式 redistribute.)
+    """
+
+    def __init__(self, weight: torch.Tensor, vocab_size: int, tp_group):
         super().__init__()
-        self.vocab_size = cfg.vocab_size
-        self.embed = nn.Parameter(embed_w)
-        spmd.assert_type(self.embed, {"dp": spmd.R, "tp": spmd.I})
+        self.weight = nn.Parameter(weight)
+        spmd.assert_type(self.weight, {"dp": spmd.R, "tp": spmd.S(0)})
+        self.vocab_size = vocab_size
+        self.tp_group = tp_group
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        tp_group = self.tp_group
+        if tp_group is None or dist.get_world_size(tp_group) == 1:
+            h = F.embedding(tokens, self.weight)
+            return spmd.assert_type(h, {"dp": spmd.S(0), "tp": spmd.I})
+        # masked 查表是 rank 本地计算 (索引/掩码由 token 派生, 参与类型传播
+        # 会被 I/V 混合检查拒绝), 作为黑盒区域处理, 边界断言部分和类型
+        with spmd.no_typecheck():
+            tp_size = dist.get_world_size(tp_group)
+            offset = dist.get_rank(tp_group) * (
+                (self.vocab_size + tp_size - 1) // tp_size
+            )
+            in_range = (tokens >= offset) & (
+                tokens < offset + self.weight.shape[0]
+            )
+            local_input = (tokens - offset).clamp(0, self.weight.shape[0] - 1)
+            emb = F.embedding(local_input, self.weight)
+            emb = emb * in_range.unsqueeze(-1).to(emb.dtype)
+        emb = spmd.assert_type(emb, {"dp": spmd.S(0), "tp": spmd.P})
+        out = spmd.redistribute(emb, "tp", src=spmd.P, dst=spmd.I)  # all_reduce
+        return spmd.assert_type(out, {"dp": spmd.S(0), "tp": spmd.I})
+
+
+class MiniLM(nn.Module):
+    """词表并行 lm_head + loss parallelism 的交叉熵.
+
+    lm_head 权重 [vocab, dim] 沿词表维切在 tp 轴, 每 rank 只算自己段的
+    logits {tp: S(-1)}; 入口与 torchtitan lm_head 的 ShardingConfig
+    (in_dst: tp=R) 一致走 gather_tp_input。交叉熵调用 loss.py 的
+    词表并行实现 (对齐 torchtitan components/loss.py): 不物化完整
+    [B*T, vocab] 张量, 通信量 O(token 数) 而非 O(token 数 x vocab).
+    """
+
+    def __init__(self, cfg: Config, embed, blocks, final_norm, head_w, tp_group):
+        super().__init__()
+        self.embed = embed
         self.blocks = nn.ModuleList(blocks)
         self.final_norm = RMSNorm(final_norm)
         self.head_w = nn.Parameter(head_w)
-        spmd.assert_type(self.head_w, {"dp": spmd.R, "tp": spmd.I})
+        spmd.assert_type(self.head_w, {"dp": spmd.R, "tp": spmd.S(0)})
+        self.global_vocab_size = cfg.vocab_size
+        self.tp_group = tp_group
 
     def forward(self, tokens: torch.Tensor, labels: torch.Tensor):
-        h = spmd.assert_type(
-            F.embedding(tokens, self.embed), {"dp": spmd.S(0), "tp": spmd.I}
-        )
+        h = self.embed(tokens)
         for blk in self.blocks:
             h = blk(h)
         h = self.final_norm(h)
+        # lm_head 是列并行(词表维切分): 入口同样需要 I -> R 转换, 其 backward
+        # 的 all_reduce 把各 rank 经自己词表段算出的部分 grad_h 求和
+        h = gather_tp_input(h)
         logits = F.linear(h, self.head_w)
-        logits = spmd.assert_type(logits, {"dp": spmd.S(0), "tp": spmd.I})
+        logits = spmd.assert_type(logits, {"dp": spmd.S(0), "tp": spmd.S(-1)})
 
-        # 手写交叉熵: token 维在 dp 上是分片的, 因此每 rank 的 loss 是
-        # 全局损失的部分和 -> 类型 {dp: P}. (assert_type 允许 V -> P 的细化)
-        logp = F.log_softmax(logits.view(-1, self.vocab_size), dim=-1)
-        nll = -logp.gather(1, labels.view(-1, 1)).squeeze(1)
-        loss = nll.sum() / nll.numel()
+        # loss parallelism: sum reduction; token 维在 dp 上分片 -> 除以
+        # token 数后每 rank 的 loss 是全局平均的部分和 {dp: P}
+        loss_sum = cross_entropy_loss(
+            logits.view(-1, logits.shape[-1]),
+            labels.view(-1),
+            tp_group=self.tp_group,
+            global_vocab_size=self.global_vocab_size,
+        )
+        loss = loss_sum / labels.numel()
         return logits, spmd.assert_type(loss, {"dp": spmd.P, "tp": spmd.I})
 
 
-def build_tp_model(cfg: Config, state: dict, tp_size: int) -> MiniLM:
+def build_tp_model(cfg: Config, state: dict, mesh) -> MiniLM:
     """从全局初始权重构造 TP 模型: shard() 本地切片 + assert_type 标注类型."""
-    tp = tp_size
+    tp_group = mesh.get_group("tp")
+    tp = dist.get_world_size(tp_group)
     D = cfg.dim
     n_heads_tp = cfg.n_heads // tp
     head_dim = D // cfg.n_heads
@@ -232,4 +290,10 @@ def build_tp_model(cfg: Config, state: dict, tp_size: int) -> MiniLM:
             tp_shard_dim1(state[p + "down_w"]), tp_replicated(state[p + "down_b"]),
         )
         blocks.append(Block(attn, mlp, state[p + "norm1"], state[p + "norm2"]))
-    return MiniLM(cfg, state["embed"], blocks, state["final_norm"], state["head_w"])
+    embed = VocabParallelEmbedding(
+        tp_shard_dim0(state["embed"]), cfg.vocab_size, tp_group
+    )
+    return MiniLM(
+        cfg, embed, blocks, state["final_norm"], tp_shard_dim0(state["head_w"]),
+        tp_group,
+    )

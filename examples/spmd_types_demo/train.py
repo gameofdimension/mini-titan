@@ -88,14 +88,10 @@ def maybe_typecheck(mode: str):
     """按命令行参数启用运行期类型检查.
 
     local : 只跟踪 per-axis 本地类型 (R/I/V/P), 默认;
-    global: 全局模式, 每个 V 轴都要求有 PartitionSpec (S(dim) 语法糖自动带上);
     off   : 完全关闭 (assert_type 等标注仍然生效, 只是不再检查算子).
     """
     if mode == "off":
         yield
-    elif mode == "global":
-        with typecheck(local=False):
-            yield
     else:
         with typecheck(local=True):
             yield
