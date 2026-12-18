@@ -38,6 +38,7 @@ uv pip install -r requirements.txt jax --index-url http://pypi.vip.vip.com/simpl
 # 3. Optional, kimi_k3 only: VLM deps, all available on the mirror.
 # uv pip install torchvision av --index-url http://pypi.vip.vip.com/simple
 
-CUDA_VISIBLE_DEVICES=0,1,2,3 NGPU=4 \
+# Defaults to GPUs 0,1,2,3; override with e.g. CUDA_VISIBLE_DEVICES=4,5,6,7.
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3} NGPU=4 \
   MODULE=torchtitan_recipes.tests.models.deepseek_v4 CONFIG=deepseek_v4_debugmodel_fsdp2_tp2_ep2 \
   ./run_train.sh

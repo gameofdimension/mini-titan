@@ -126,6 +126,8 @@ def get_peak_flops(device_name: str) -> float:
     if "A100" in device_name:
         # data from https://www.nvidia.com/en-us/data-center/a100/
         return 312e12
+    elif "L20" in device_name:
+        return 120e12
     elif "A6000" in device_name:
         # data from https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/
         # quadro-product-literature/proviz-print-nvidia-rtx-a6000-datasheet-us-nvidia-1454980-r9-web%20(1).pdf

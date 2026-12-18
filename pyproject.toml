@@ -18,7 +18,7 @@ dependencies = [
 
     # Hugging Face integrations
     "datasets>=3.6.0,<4.8.0",
-    "tokenizers>=0.15.0",
+    "tokenizers>=0.15.0,<1.0.0",  # 1.0 moved encode/decode/token_to_id to Tokenizer.compile()
     "renderers==0.1.11",
     "safetensors",
 

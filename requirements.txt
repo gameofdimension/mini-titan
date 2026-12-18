@@ -2,7 +2,9 @@ grain == 0.2.18
 datasets >= 3.6.0, < 4.8.0
 tensorboard
 wandb
-tokenizers >= 0.15.0
+# tokenizers 1.0 moved encode/decode/token_to_id to Tokenizer.compile(), which
+# torchtitan/components/tokenizer.py does not support yet.
+tokenizers >= 0.15.0, < 1.0.0
 renderers == 0.1.11
 safetensors
 einops
