@@ -59,6 +59,42 @@ tree does not have (`models/base/`, `VocabParallelEmbedding`,
 range is part of that refactor, so taking a newer qwen3 means porting the
 refactor first.
 
+## MFU on L20
+
+Two pieces are synced from upstream `qwen3-repro` (`51bb731d4`, on top of
+`3f967b109`) so that the MFU this tree prints for Qwen3 means the same thing
+as upstream's:
+
+- `torchtitan/tools/utils.py`: the L20's dense BF16 peak, 119.5 TFLOPS.
+  Before, an L20 fell back to the A100's 312 TFLOPS and every MFU was 2.6x
+  too low. An unlisted GPU still falls back to A100 here; upstream now
+  returns `None` and prints no MFU.
+- The per-microbatch FLOPs estimate, in place of the per-token constant:
+  `models/common/flops.py` (byte-identical to upstream),
+  `BaseAttention.Config.flops` / `GQAttention.Config.flops`, and
+  `Decoder.Config.get_parameter_counts` / `build_flops_estimator`, wired
+  through `TrainingEngine` (one estimate per microbatch, summed into
+  `ForwardBackwardResult.num_flops`), `Trainer` (accumulated per log window,
+  averaged over the DP mesh) and `MetricsProcessor.log(num_flops=...)`.
+  The old formula charged every token `max_context_length` attention keys;
+  the new one charges each query its `position + 1` and skips padding. On
+  real c4 microbatches that is 1.5x fewer FLOPs at context 4096 and 2.3x at
+  8192.
+
+Qwen3 is the only model on the new estimate. DeepSeek V3/V4 and Kimi K3
+keep `get_nparams_and_flops`: their attention configs have no `flops`, which
+`build_flops_estimator` detects with an empty-batch probe and reports as
+`NotImplementedError`. The engine then falls back to per-token FLOPs times
+the microbatch token budget, which is the number the old metrics path
+produced.
+
+Where this tree deviates from upstream's implementation: `FlopsEstimator`
+lives in `protocols/model.py`; the inner forward/backward runners return a
+`ForwardBackwardResult` whose `num_flops` defaults to 0 and
+`forward_backward()` fills it in; `GQAttention.Config.flops` rejects inner
+attentions that are not quadratic kernels (KDA exists in this tree);
+`dist_mean` was added to `distributed/utils.py`.
+
 ## Usage
 
 Same as upstream. Environment needs nightly torch (>= 2.16.0.dev, for
@@ -107,3 +143,21 @@ Qwen3 (added 2026-12-22, torch 2.16.0.dev20261007+cu130, 2x L20):
   (15 pre-existing + 6 in `test_qwen3.py`). `test_deepseek_v4_compressor.py`
   is pytest-only and pytest is not installed in .venv-dsv4, so it is not
   covered by this run
+
+MFU (added 2026-12-22, 1x L20):
+
+- `qwen3_0_6b` at seq_len 4096 (16,384 tokens per step): the trainer's own
+  steady-state MFU (steps 4-10, after warmup and CUDA graph recording) is
+  52.7%. Upstream `qwen3-repro` prints 57.5-58.6% at 36,864 tokens per step
+  on the same GPU; attention backend, `max_num_documents` and tokens per
+  step are not matched, so the gap is not attributed
+- the FLOPs behind those steps were cross-checked against upstream's own
+  `build_flops_estimator` on the same microbatches: within 0.06% per step,
+  which is the log's rounding
+- DeepSeek V4 keeps its old TFLOPS: `deepseek_v4_debugmodel_fsdp2_tp2_ep2`
+  exits 0, and single-GPU `deepseek_v4_debugmodel` prints the same TFLOPS
+  as the committed code did before this change. That single-GPU config
+  fails at its CUDA graph step on this box (`Cannot copy between CPU and
+  CUDA tensors during CUDA graph capture`) both before and after
+- adds `test_flops_estimators.py` (6 tests) and `test_tools_utils.py` (1);
+  CPU suite now 28 passed, the 21 above plus these 7

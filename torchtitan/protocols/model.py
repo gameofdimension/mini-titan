@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Self, TYPE_CHECKING
 
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     )
 
     from .state_dict_adapter import BaseStateDictAdapter
+
+
+FlopsEstimator = Callable[[Mapping[str, Any]], int]
 
 
 class BaseModel(Module, ABC):

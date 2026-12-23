@@ -830,6 +830,14 @@ class BaseAttention(Module):
         def __post_init__(self):
             assert self.n_heads > 0, "n_heads must be > 0"
 
+        def flops(self, positions: torch.Tensor) -> int:
+            """Training attention contractions, excluding parameter-based work.
+
+            ``positions`` holds each non-padding query's position in its
+            document, e.g. ``[0, 1, 2, 0, 1]`` for documents of lengths 3 and 2.
+            """
+            raise NotImplementedError(type(self).__qualname__)
+
 
 class QKVLinear(Module):
     """Single fused linear projection, split along R dimension.
@@ -939,6 +947,35 @@ class GQAttention(BaseAttention):
                     f"n_heads ({self.n_heads}) must be divisible by "
                     f"n_kv_heads ({n_kv_heads})"
                 )
+
+        def flops(self, positions: torch.Tensor) -> int:
+            from torchtitan.models.common.flops import quadratic_attention_flops
+
+            if not isinstance(
+                self.inner_attention,
+                (
+                    FlexInnerAttention.Config,
+                    VarlenInnerAttention.Config,
+                    ScaledDotProductInnerAttention.Config,
+                ),
+            ):
+                # A linear-attention kernel behind GQAttention (e.g. KDA) has a
+                # different cost model and no per-batch estimate here.
+                raise NotImplementedError(
+                    f"{type(self.inner_attention).__qualname__} behind "
+                    f"{type(self).__qualname__}"
+                )
+            head_dim = self.head_dim or self.dim // self.n_heads
+            # A causal query at document position p attends to p + 1 keys.
+            num_keys = positions + 1
+            if isinstance(self.inner_attention, SlidingWindowFlexInnerAttention.Config):
+                num_keys = num_keys.clamp(max=self.inner_attention.window_size)
+            return quadratic_attention_flops(
+                num_heads=self.n_heads,
+                qk_head_dim=head_dim,
+                v_head_dim=head_dim,
+                num_keys=num_keys,
+            )
 
     def __init__(self, config: Config):
         super().__init__()

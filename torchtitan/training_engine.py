@@ -46,6 +46,7 @@ from torchtitan.observability.metrics import (
 from torchtitan.observability.profiler import Profiler
 from torchtitan.observability.sdc_replayer import SDCReplayer
 from torchtitan.protocols import BaseModel
+from torchtitan.protocols.model import FlopsEstimator
 from torchtitan.quantization.utils import has_quantization
 from torchtitan.tools import utils
 from torchtitan.tools.garbage_collector import GarbageCollector
@@ -61,6 +62,16 @@ logger = logging.getLogger(__name__)
 class ForwardBackwardResult(NamedTuple):
     loss: torch.Tensor
     loss_metrics: list[dict[str, torch.Tensor]]
+    # Inner forward/backward runners leave this at the default; forward_backward()
+    # fills it in, since FLOPs are estimated during preprocessing, outside
+    # CUDA graph capture and SDC replay.
+    num_flops: int = 0
+    """FLOPs of this DP rank's raw microbatches, before any reduction.
+
+    Counts the whole logical model, not this rank's TP/PP/EP shard, and is
+    identical across CP ranks. Trainers average it over the DP mesh; CP ranks
+    hold the same value, so CP is not reduced.
+    """
 
 
 _ForwardBackwardFn: TypeAlias = Callable[
@@ -223,7 +234,13 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     ntokens_seen: int
     sdc_replayer: SDCReplayer | None
     model_param_count: int
+    flops_estimator: FlopsEstimator | None
+    """Per-microbatch FLOPs estimate, or ``None`` for a model without one."""
+    _forward_backward_num_flops: int
+    """Logical FLOPs accumulated during preprocessing for the current invocation."""
     num_flops_per_token: int
+    """Per-token FLOPs from ``get_nparams_and_flops``; used only when
+    ``flops_estimator`` is ``None``."""
     has_quantization: bool
     loss: torch.Tensor
     loss_metrics: dict[str, torch.Tensor]
@@ -251,6 +268,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.num_accumulation_steps = 1
         self.num_completed_steps = 0
         self.ntokens_seen = 0
+        self._forward_backward_num_flops = 0
         self.sdc_replayer = None
         self._cuda_graph_per_accumulation_group_enabled = False
         self._dist_moe_runtime = None
@@ -340,12 +358,24 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             if adapter_cls is not None
             else None
         )
-        (
-            self.model_param_count,
-            self.num_flops_per_token,
-        ) = self.model_config.get_nparams_and_flops(
-            model, self.config.training.max_context_length
-        )
+        try:
+            self.flops_estimator = self.model_config.build_flops_estimator(
+                model, seq_len=self.model_config.max_context_length
+            )
+        except NotImplementedError:
+            # Models whose attention has no per-batch estimate (DeepSeek V3/V4,
+            # Kimi K3) keep the per-token number from get_nparams_and_flops().
+            self.flops_estimator = None
+        if self.flops_estimator is None:
+            (
+                self.model_param_count,
+                self.num_flops_per_token,
+            ) = self.model_config.get_nparams_and_flops(
+                model, self.config.training.max_context_length
+            )
+        else:
+            self.num_flops_per_token = 0
+            self.model_param_count = self.model_config.get_parameter_counts(model)[0]
         config = self.config
         if self.parallelism_context.pp_enabled:
             (
@@ -553,6 +583,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.optim.zero_grad(
             set_to_none=not self._cuda_graph_per_accumulation_group_enabled
         )
+        self._forward_backward_num_flops = 0
         preprocessed_microbatch_groups = self._preprocess_microbatch_groups(
             microbatch_groups
         )
@@ -585,7 +616,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             )
 
         self.loss = result.loss
-        return result
+        # The runners above only compute loss and metrics; FLOPs were estimated
+        # during preprocessing, outside CUDA graph capture and SDC replay.
+        return result._replace(num_flops=self._forward_backward_num_flops)
 
     def _preprocess_microbatch_groups(
         self,
@@ -596,6 +629,17 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         for microbatch_group in microbatch_groups:
             prepared_microbatches: list[tuple[Any, ...]] = []
             for microbatch in microbatch_group:
+                if self.flops_estimator is not None:
+                    self._forward_backward_num_flops += self.flops_estimator(
+                        microbatch.as_input_dict()
+                    )
+                else:
+                    # The per-token estimate times the microbatch's token budget,
+                    # padding included, as the former metrics path computed it.
+                    self._forward_backward_num_flops += (
+                        self.num_flops_per_token
+                        * self.config.training.num_tokens_per_microbatch_per_dp_rank
+                    )
                 with (
                     sl.log_trace_span("preprocess_inputs"),
                     self.parallelism_context.activate_spmd(),

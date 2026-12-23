@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, cast
 
 import spmd_types as spmd
@@ -25,10 +26,14 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder_sharding import decoder_input_sharding
 from torchtitan.models.common.embedding import Embedding
 from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.flops import (
+    active_parameter_flops_per_token,
+    get_parameter_counts,
+)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.protocols.model import BaseModel
+from torchtitan.protocols.model import BaseModel, FlopsEstimator
 from torchtitan.protocols.module import Module, ModuleDict
 
 __all__ = ["Decoder", "TransformerBlock"]
@@ -137,6 +142,60 @@ class Decoder(BaseModel):
                 (layer.moe for layer in self.layers if layer.moe is not None),
                 None,
             )
+
+        def get_parameter_counts(self, model: Module) -> tuple[int, int]:
+            """Return total and architecturally active native decoder parameters."""
+            return get_parameter_counts(model)
+
+        def build_flops_estimator(
+            self,
+            model: Module,
+            *,
+            seq_len: int,
+            excluded_submodules: tuple[Module | None, ...] = (),
+        ) -> FlopsEstimator:
+            # Attention cost comes from each microbatch's document positions.
+            del seq_len
+            parameter_flops_per_token = active_parameter_flops_per_token(
+                model, excluded_submodules=excluded_submodules
+            )
+
+            def equal_ignoring_param_init(a: object, b: object) -> bool:
+                # Layers often differ only in depth-scaled param_init, which
+                # does not change FLOPs.
+                if is_dataclass(a) and type(a) is type(b):
+                    return all(
+                        field.name == "param_init"
+                        or equal_ignoring_param_init(
+                            getattr(a, field.name), getattr(b, field.name)
+                        )
+                        for field in fields(a)
+                    )
+                return a == b
+
+            # Layers repeat a few attention configs; count each distinct one once.
+            attention_counts: list[tuple[BaseAttention.Config, int]] = []
+            for _, attention, _, _ in self.traverse(BaseAttention.Config):
+                # Probe with an empty batch, so an attention config without a
+                # per-batch estimate (e.g. MLA or KDA) opts out here, at build
+                # time, instead of failing on the first real microbatch.
+                attention.flops(torch.empty(0, dtype=torch.long))
+                for i, (seen, count) in enumerate(attention_counts):
+                    if equal_ignoring_param_init(seen, attention):
+                        attention_counts[i] = (seen, count + 1)
+                        break
+                else:
+                    attention_counts.append((attention, 1))
+
+            def estimate(input_dict: Mapping[str, Any]) -> int:
+                # Padding does no useful work, so it is not counted.
+                positions = input_dict["positions"][~input_dict["padding_mask"]]
+                return parameter_flops_per_token * positions.numel() + sum(
+                    count * attention.flops(positions)
+                    for attention, count in attention_counts
+                )
+
+            return estimate
 
     # Set by the trainer when ChunkedLossWrapper is used, so lm_head is applied
     # per-chunk inside the loss function instead of in forward().

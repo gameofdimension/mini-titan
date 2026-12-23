@@ -107,7 +107,7 @@ def get_local_device() -> torch.device:
     return torch.device(device_type, device_index)
 
 
-# hardcoded BF16 type peak flops for NVIDIA A100, H20, H100, H200, B200 GPU,
+# hardcoded BF16 type peak flops for NVIDIA A100, H20, L20, H100, H200, B200 GPU,
 # AMD MI250, MI300X, MI325X, MI350X, MI355X, Intel PVC, and AWS Trainium/Inferentia
 def get_peak_flops(device_name: str) -> float:
     try:
@@ -152,6 +152,11 @@ def get_peak_flops(device_name: str) -> float:
         # Ref: https://www.tomshardware.com/news/
         # nvidias-latest-regulation-compliant-gpu-for-china-has-been-delayed-to-early-next-year
         return 148e12
+    elif "L20" in device_name:
+        # NVIDIA L20 (Ada Lovelace, 92 SMs): 119.5 TFLOPS dense BF16 Tensor
+        # Core peak (239 TFLOPS with 2:1 structured sparsity). Verified on-device
+        # with a dense BF16 cuBLAS GEMM (~116.7 TFLOPS).
+        return 119.5e12
     elif "GB200" in device_name or "GB300" in device_name:
         # Grace Blackwell Superchips (Grace CPU + Blackwell GPU)
         # BF16 dense per GPU: 2,500 TFLOPS (half of 5,000 TFLOPS with sparsity)
