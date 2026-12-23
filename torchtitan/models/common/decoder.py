@@ -203,6 +203,14 @@ class Decoder(BaseModel):
     # inputs (bool kwargs cause 'has no attribute requires_grad' errors).
     _skip_lm_head: bool = False
 
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        super()._parallelize(parallelism_context)
+        if self.enable_weight_tying:
+            # Distributing states registers a new Parameter in each module,
+            # which unties the weights. Tie them again before FSDP groups the
+            # tied modules, so it shards and communicates one parameter.
+            self.tok_embeddings.weight = self.lm_head.weight
+
     def _apply_fsdp(
         self,
         *,
@@ -291,10 +299,10 @@ class Decoder(BaseModel):
         buffer_device: torch.device | None = None,
     ) -> None:
         if self.enable_weight_tying:
-            # Re-tie before init: on meta device the ``__init__`` tying may not
-            # have taken effect, and ``tok_embeddings.weight`` is skipped by
-            # ``skip_param_init``, so re-point it at the initialized lm_head
-            # weight.
+            # Re-tie before init as a safety net: ``_parallelize`` restores the
+            # tie after distributing states. The embedding weight is skipped by
+            # ``skip_param_init``, so it has to point at the lm_head weight
+            # before that is initialized below.
             assert self.tok_embeddings is not None and self.lm_head is not None
             self.tok_embeddings.weight = self.lm_head.weight
         super().init_states(buffer_device=buffer_device)

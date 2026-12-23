@@ -12,15 +12,18 @@ extracted from.
 """
 
 import unittest
+from unittest import mock
 
 import spmd_types as spmd
 import torch
+import torch.nn as nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.models.qwen3 import MODEL_FLAVORS, build_model_config
 from torchtitan.models.qwen3.model import Qwen3Model
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
+from torchtitan.protocols.module import Module
 
 
 # flavor -> (tied embeddings, n_layers, dim, n_heads, n_kv_heads, ffn hidden dim)
@@ -202,6 +205,28 @@ class TestQwen3Forward(unittest.TestCase):
             out[doc_len:], out_perturbed_head[doc_len:], rtol=0, atol=0
         )
         self.assertFalse(torch.equal(out[:doc_len], out_perturbed_head[:doc_len]))
+
+
+class TestQwen3WeightTying(unittest.TestCase):
+    def test_parallelize_reties_weights_after_distributing_states(self) -> None:
+        config = build_model_config("debugmodel", seq_len=512)
+        model = Qwen3Model(config)
+        model.init_states()
+        self.assertIs(model.tok_embeddings.weight, model.lm_head.weight)
+
+        def untie_weights(module, parallelism_context) -> None:
+            # Stand-in for ``Module._distribute_states``, which registers a new
+            # Parameter in each module.
+            module.tok_embeddings.register_parameter(
+                "weight", nn.Parameter(module.tok_embeddings.weight.detach().clone())
+            )
+
+        # FSDP all-gathers the shared weight once per unit only if it sees one
+        # parameter, so the tie has to hold again by the end of ``_parallelize``.
+        with mock.patch.object(Module, "_parallelize", untie_weights):
+            model._parallelize(parallelism_context=None)
+
+        self.assertIs(model.tok_embeddings.weight, model.lm_head.weight)
 
 
 if __name__ == "__main__":
