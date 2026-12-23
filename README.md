@@ -18,6 +18,7 @@ torchtitan_recipes/         tests/models/{deepseek_v3,deepseek_v4,kimi_k3,qwen3}
                             models/{deepseek_v3,qwen3}.py (full-size recipes),
                             overrides/{fused_mla,fused_swiglu}.py
 tests/                      unit tests for the four models + local assets
+scripts/                    standalone debug/helper entrypoints (upstream scripts/ location)
 run_train.sh, requirements.txt, pyproject.toml, .ci/docker/requirements-vlm.txt
 ```
 
